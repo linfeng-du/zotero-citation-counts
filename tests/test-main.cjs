@@ -1,6 +1,10 @@
 "use strict";
 
 const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const path = require("node:path");
+const vm = require("node:vm");
+const zlib = require("node:zlib");
 const SSCitationColumn = require("../src/main.js");
 const match = require("../src/matching.js");
 
@@ -13,8 +17,8 @@ const deferred = () => {
   return { promise, resolve, reject };
 };
 const noteStorePath = "managed-citation-note";
-const apiKeyPref = "ssCitationColumn.apiKey";
-const paperID = number => number.toString(16).padStart(40, "0");
+const apiKeyPref = "zoteroCitationCounts.openalexApiKey";
+const workID = number => "W" + (1000000000 + number);
 
 function makeItem(key = "ITEM1", overrides = {}) {
   const fields = {
@@ -31,32 +35,36 @@ function makeItem(key = "ITEM1", overrides = {}) {
       assert.notEqual(field.toLowerCase(), "extra", "must not read or write Extra");
       return fields[field] || "";
     },
-    getCreators: () => overrides.creators || [{ creatorTypeID: 1, lastName: "Vaswani" }],
+    getCreators: () => overrides.creators || [{ creatorTypeID: 1, firstName: "Ashish", lastName: "Vaswani" }],
     setField() { assert.fail("must not modify any Zotero bibliography field"); },
     save() { assert.fail("must not save a Zotero item"); },
     saveTx() { assert.fail("must not save a Zotero item"); }
   };
 }
 
-function resultFor(item, count = 42, id = paperID(1)) {
-  const externalIds = {};
+function resultFor(item, count = 42, id = workID(1)) {
+  const ids = { openalex: "https://openalex.org/" + id };
   for (const external of match.identifiers(item.fields)) {
-    if (external.startsWith("DOI:")) externalIds.DOI = external.slice(4);
-    if (external.startsWith("ARXIV:")) externalIds.ArXiv = external.slice(6);
+    if (external.startsWith("DOI:")) ids.doi = "https://doi.org/" + external.slice(4);
+    if (external.startsWith("ARXIV:")) ids.arxiv = "https://arxiv.org/abs/" + external.slice(6);
   }
   return {
-    paperId: id, title: item.fields.title, year: Number(item.fields.date.slice(0, 4)),
-    authors: item.getCreators().map(author => ({ name: author.lastName })),
-    externalIds, citationCount: count
+    id: ids.openalex, ids, doi: ids.doi || null, type: "article", locations: [],
+    title: item.fields.title, publication_year: Number(item.fields.date.slice(0, 4)),
+    authorships: item.getCreators().map((author, index) => {
+      const name = [author.firstName, author.lastName].filter(Boolean).join(" ");
+      return { author_position: index ? "middle" : "first", raw_author_name: name, author: { display_name: name } };
+    }),
+    cited_by_count: count
   };
 }
 
-function seed(item, count = 17, id = paperID(1)) {
+function seed(item, count = 17) {
   return {
-    version: 1, source: "semantic-scholar", items: {
+    version: 1, source: "openalex", items: {
       [item.libraryID + ":" + item.key]: {
         title: match.normalizeTitle(item.fields.title), identifiers: match.identifiers(item.fields),
-        paperId: id, count, updatedAt: "2026-01-01T00:00:00.000Z"
+        count, updatedAt: "2026-01-01T00:00:00.000Z"
       }
     }
   };
@@ -69,13 +77,15 @@ function response(status, data, retryAfter) {
   };
 }
 
-function noTitleCandidate(call) {
-  assert.equal(call.method, "GET");
-  if (call.parsed.pathname === "/graph/v1/paper/search/match") {
-    return response(404, { error: "Title match not found" });
-  }
-  assert.equal(call.parsed.pathname, "/graph/v1/paper/search");
-  return response(200, { total: 0, offset: 0 });
+function list(results) {
+  return response(200, { meta: { count: results.length, timed_out: false }, results });
+}
+
+function noTitleCandidate() { return list([]); }
+
+function doiValues(call) {
+  assert.match(call.filter, /^doi:/);
+  return call.filter.slice(4).split("|").map(value => value.replace(/^https:\/\/doi\.org\//, ""));
 }
 
 function makeHarness({ notes = new Map(), prefs = new Map(), initialNote, readError, writeError } = {}) {
@@ -155,15 +165,18 @@ function makeHarness({ notes = new Map(), prefs = new Map(), initialNote, readEr
     HTTP: {
       async request(method, url, options) {
         const parsed = new URL(url);
+        assert.equal(method, "GET");
+        assert.equal(options.body, undefined);
+        assert.equal(parsed.searchParams.has("api_key"), false);
         assert.equal(parsed.protocol, "https:");
-        assert.equal(parsed.hostname, "api.semanticscholar.org");
+        assert.equal(parsed.hostname, "api.openalex.org");
         assert.equal(options.responseType, "json");
         assert.equal(options.successCodes, false);
         assert.equal(options.debug, false, "HTTP debugging must not expose the API key");
         assert.equal(options.followRedirects, false, "credentials must not follow redirects to another host");
         const call = {
           method, url, parsed, options, time: h.clock,
-          body: options.body ? JSON.parse(options.body) : undefined
+          filter: parsed.searchParams.get("filter")
         };
         calls.http.push(call);
         options.cancellerReceiver?.(() => { calls.cancelled++; h.onCancel?.(); });
@@ -171,7 +184,7 @@ function makeHarness({ notes = new Map(), prefs = new Map(), initialNote, readEr
         return h.respond(call, calls.http.length - 1);
       }
     },
-    openInViewer() { assert.fail("Semantic Scholar must never open a browser window"); },
+    openInViewer() { assert.fail("OpenAlex must never open a browser window"); },
     logError(error) { calls.errors.push(error); },
     alert(window, title, message) { calls.alerts.push({ title, message }); },
     getMainWindow: () => ({})
@@ -181,7 +194,7 @@ function makeHarness({ notes = new Map(), prefs = new Map(), initialNote, readEr
   const readNote = () => {
     if (!notes.has(noteStorePath)) return {};
     const snapshot = JSON.parse(notes.get(noteStorePath));
-    if (snapshot.version !== 1 || snapshot.source !== "semantic-scholar"
+    if (snapshot.version !== 1 || snapshot.source !== "openalex"
         || !snapshot.items || typeof snapshot.items !== "object" || Array.isArray(snapshot.items)) {
       throw new Error("The citation data note is invalid.");
     }
@@ -198,12 +211,12 @@ function makeHarness({ notes = new Map(), prefs = new Map(), initialNote, readEr
       if (h.beforeWrite) await h.beforeWrite();
       if (h.writeError) throw h.writeError;
       const records = { ...readNote(), ...changes };
-      notes.set(noteStorePath, JSON.stringify({ version: 1, source: "semantic-scholar", items: records }));
+      notes.set(noteStorePath, JSON.stringify({ version: 1, source: "openalex", items: records }));
       return structuredClone(records);
     },
     async stop() { calls.storeStops++; },
     receiveSyncedRecords(records) {
-      notes.set(noteStorePath, JSON.stringify({ version: 1, source: "semantic-scholar", items: records }));
+      notes.set(noteStorePath, JSON.stringify({ version: 1, source: "openalex", items: records }));
       this.onChange(structuredClone(records));
     }
   };
@@ -226,7 +239,7 @@ function makeHarness({ notes = new Map(), prefs = new Map(), initialNote, readEr
       writeUTF8() { calls.legacyWrites++; assert.fail("must not create a separate cache file"); },
       remove() { assert.fail("must not delete the existing legacy JSON cache"); }
     },
-    pluginID: "test-ss@example.invalid", match, URL, setTimeout, clearTimeout
+    pluginID: "test-zcc@example.invalid", match, URL, setTimeout, clearTimeout
   });
   h.plugin.now = () => h.clock;
   h.plugin.delay = async ms => { calls.delays.push(ms); h.clock += ms; };
@@ -303,6 +316,78 @@ function nativeColumnCompare(a, b, collation, direction) {
   return comparison * direction;
 }
 
+test("packaged bootstrap loads the OpenAlex provider without CommonJS and tears down its UI", async () => {
+  const h = makeHarness();
+  const Zotero = h.plugin.Zotero;
+  Zotero.initializationPromise = Promise.resolve();
+  const legacyHTML = "<p>Semantic Scholar Citation Data</p><pre>SSCC1:GZIP:legacy</pre>";
+  const notes = [{ isNote: () => true, getNote: () => legacyHTML }];
+  Zotero.Libraries.getAll = () => [{ libraryID: 1, libraryType: "user", editable: true }];
+  Zotero.Items.getAll = async () => notes;
+  Zotero.Item = class Note {
+    constructor(type) { assert.equal(type, "note"); }
+    isNote() { return true; }
+    getNote() { return this.html || ""; }
+    setNote(html) { this.html = html; }
+    async save() { this.id = notes.push(this); }
+  };
+  Zotero.DB = { executeTransaction: async fn => fn() };
+  Zotero.Utilities = { Internal: {
+    gzip: async text => zlib.gzipSync(text).toString("latin1"),
+    gunzip: async binary => zlib.gunzipSync(Buffer.from(binary, "latin1")).toString("utf8")
+  } };
+  const rootURI = "jar:file:///test.xpi!/";
+  const build = fs.readFileSync(path.join(__dirname, "../scripts/build.py"), "utf8");
+  const runtime = build.match(/RUNTIME\s*=\s*\(([^)]+)\)/)[1];
+  const readPackaged = name => {
+    assert.ok(runtime.includes('"' + name + '"'), name + " must ship in the XPI");
+    return fs.readFileSync(path.join(__dirname, "../src", name), "utf8");
+  };
+  const manifest = JSON.parse(readPackaged("manifest.json"));
+  assert.equal(manifest.name, "Zotero Citation Counts");
+  const { id, update_url } = manifest.applications.zotero;
+  assert.equal(id, "gs-citation-column@local.codex", "upgrades must preserve the add-on ID");
+  assert.equal(update_url, "https://github.com/linfeng-du/zotero-citation-counts/releases/latest/download/updates.json");
+  const prefs = readPackaged("preferences.xhtml");
+  assert.ok(prefs.includes('preference="extensions.zotero.' + apiKeyPref + '"'));
+  assert.ok(prefs.includes("OpenAlex API Key:"));
+  const Services = { prompt: h.plugin.promptService, scriptloader: {
+    loadSubScript(uri, scope) {
+      assert.ok(uri.startsWith(rootURI));
+      const filename = uri.slice(rootURI.length);
+      if (!vm.isContext(scope)) vm.createContext(scope);
+      vm.runInContext(readPackaged(filename), scope, { filename });
+    }
+  } };
+  const context = vm.createContext({ Zotero, Services, setTimeout, clearTimeout });
+  vm.runInContext(readPackaged("bootstrap.js"), context, { filename: "bootstrap.js" });
+  await context.startup({ id, rootURI });
+  assert.equal(typeof context.pluginScope.OpenAlexClient, "function");
+  assert.equal(h.column.pluginID, id);
+  assert.equal(h.column.label, "Cited By");
+  assert.equal(h.updatedColumn.label, "Citations Updated");
+  assert.equal(h.calls.http.length, 0);
+  assert.equal(h.calls.errors.length, 0);
+  const item = makeItem("ABC12345");
+  assert.equal(display(h, item), "");
+  h.respond = () => list([resultFor(item, 41)]);
+  await context.runtime.updateItems([item]);
+  assert.equal(display(h, item), "41");
+  assert.equal(notes.length, 2);
+  assert.equal(notes[0].getNote(), legacyHTML);
+  assert.match(notes[1].getNote(), /<p>OpenAlex Citation Data<\/p>/);
+  await context.shutdown();
+  assert.equal(h.observers.size, 0);
+  assert.equal(h.calls.unregisterColumns.length, 2);
+  assert.equal(h.calls.unregisterMenus.length, 1);
+  assert.equal(h.calls.unregisterPanes.length, 1);
+  await context.startup({ id, rootURI });
+  assert.equal(display(h, item), "41", "a restart loads the new OpenAlex note without a lookup");
+  assert.equal(h.calls.http.length, 1);
+  assert.equal(h.calls.errors.length, 0);
+  await context.shutdown();
+});
+
 test("API key preference defaults and pane lifecycle preserve previously configured values", async () => {
   const first = makeHarness();
   await first.plugin.start();
@@ -310,9 +395,9 @@ test("API key preference defaults and pane lifecycle preserve previously configu
   assert.deepEqual(first.calls.prefWrites, [{ name: apiKeyPref, value: "" }]);
   assert.equal(first.calls.registerPanes.length, 1);
   const pane = first.calls.registerPanes[0];
-  assert.equal(pane.pluginID, "test-ss@example.invalid");
+  assert.equal(pane.pluginID, "test-zcc@example.invalid");
   assert.equal(pane.id, "ss-citation-column-preferences");
-  assert.equal(pane.label, "Semantic Scholar");
+  assert.equal(pane.label, "Zotero Citation Counts");
   assert.ok(pane.src.endsWith("preferences.xhtml"));
   first.prefs.set(apiKeyPref, "fake-key-kept-across-restarts");
   await first.plugin.stop();
@@ -346,7 +431,7 @@ test("note-only startup restores column data without API traffic or legacy file 
   await empty.plugin.stop();
 });
 
-test("synced note changes refresh the column without a new Semantic Scholar request", async () => {
+test("synced note changes refresh the column without a new OpenAlex request", async () => {
   const item = makeItem();
   const h = makeHarness();
   await h.plugin.start();
@@ -373,8 +458,8 @@ test("a lookup writes only its changed records and preserves incoming synchroniz
   await h.plugin.start();
   const lookup = h.plugin.updateItems([item]);
   await tick();
-  h.noteStore.receiveSyncedRecords(seed(incoming, 86, paperID(2)).items);
-  gate.resolve(response(200, [resultFor(item, 7)]));
+  h.noteStore.receiveSyncedRecords(seed(incoming, 86).items);
+  gate.resolve(list([resultFor(item, 7)]));
   await lookup;
   assert.deepEqual(Object.keys(h.calls.write[0].changes), ["1:ITEM1"]);
   assert.equal(display(h, item), "7");
@@ -393,7 +478,7 @@ test("a note reload error blocks updates until a valid synchronized snapshot arr
   assert.equal(display(h, item), "13");
   assert.equal(h.calls.alerts.length, 1);
   h.noteStore.receiveSyncedRecords(seed(item, 14).items);
-  h.respond = () => response(200, [resultFor(item, 15)]);
+  h.respond = () => list([resultFor(item, 15)]);
   await h.plugin.updateItems([item]);
   assert.equal(h.calls.http.length, 1);
   assert.equal(display(h, item), "15");
@@ -406,15 +491,15 @@ test("configured API key authenticates both batch and title requests without ent
   const identified = makeItem("IDENTIFIED");
   const titleOnly = makeItem("TITLE_ONLY", { fields: { DOI: "", title: "A second paper" } });
   h.respond = call => {
-    assert.equal(call.options.headers["x-api-key"], secret);
+    assert.equal(call.options.headers.Authorization, "Bearer " + secret);
     assert.ok(!call.url.includes(secret));
     assert.ok(!(call.options.body || "").includes(secret));
-    if (call.method === "POST") return response(200, [resultFor(identified, 11)]);
-    return response(200, { data: [resultFor(titleOnly, 12, paperID(2))] });
+    if (call.filter?.startsWith("doi:")) return list([resultFor(identified, 11)]);
+    return list([resultFor(titleOnly, 12, workID(2))]);
   };
   await h.plugin.start();
   await h.plugin.updateItems([identified, titleOnly]);
-  assert.deepEqual(h.calls.http.map(call => call.method), ["POST", "GET"]);
+  assert.deepEqual(h.calls.http.map(call => call.method), ["GET", "GET"]);
   assert.equal(display(h, identified), "11");
   assert.equal(display(h, titleOnly), "12");
   assert.ok(!h.notes.get(noteStorePath).includes(secret));
@@ -427,12 +512,12 @@ test("empty or whitespace keys stay anonymous and changing or clearing a key app
   for (const value of ["", "   ", "\t \n"]) {
     const h = makeHarness({ prefs: new Map([[apiKeyPref, value]]) });
     const item = makeItem();
-    h.respond = call => {
-      assert.equal(Object.hasOwn(call.options.headers, "x-api-key"), false);
-      return response(200, [resultFor(item)]);
-    };
+    h.respond = () => list([resultFor(item)]);
     await h.plugin.start();
     await h.plugin.updateItems([item]);
+    assert.equal(h.calls.http.length, 1);
+    assert.equal(Object.hasOwn(h.calls.http[0].options.headers, "Authorization"), false);
+    assert.equal(display(h, item), "42");
     await h.plugin.stop();
   }
 
@@ -440,8 +525,8 @@ test("empty or whitespace keys stay anonymous and changing or clearing a key app
   const item = makeItem();
   const observed = [];
   h.respond = call => {
-    observed.push(call.options.headers["x-api-key"]);
-    return response(200, [resultFor(item)]);
+    observed.push(call.options.headers.Authorization);
+    return list([resultFor(item)]);
   };
   await h.plugin.start();
   await h.plugin.updateItems([item]);
@@ -449,7 +534,7 @@ test("empty or whitespace keys stay anonymous and changing or clearing a key app
   await h.plugin.updateItems([item]);
   h.prefs.set(apiKeyPref, "");
   await h.plugin.updateItems([item]);
-  assert.deepEqual(observed, ["fake-first-key", "fake-second-key", undefined]);
+  assert.deepEqual(observed, ["Bearer fake-first-key", "Bearer fake-second-key", undefined]);
   await h.plugin.stop();
 });
 
@@ -475,7 +560,7 @@ test("rejected API keys stop without anonymous fallback or exposing a server-ech
     const item = makeItem();
     const h = makeHarness({ prefs: new Map([[apiKeyPref, secret]]), initialNote: seed(item, 19) });
     h.respond = call => {
-      assert.equal(call.options.headers["x-api-key"], secret);
+      assert.equal(call.options.headers.Authorization, "Bearer " + secret);
       return response(status, { message: "Rejected credential: " + secret });
     };
     await h.plugin.start();
@@ -493,14 +578,14 @@ test("rejected API keys stop without anonymous fallback or exposing a server-ech
   }
 });
 
-test("a single ID uses the batch API and stores explicit zero without touching item metadata", async () => {
+test("a single DOI uses the works filter and stores explicit zero without touching item metadata", async () => {
   const h = makeHarness();
   const item = makeItem();
   h.respond = call => {
-    assert.equal(call.method, "POST");
-    assert.equal(call.parsed.pathname, "/graph/v1/paper/batch");
-    assert.deepEqual(call.body.ids, ["DOI:10.1000/attention"]);
-    return response(200, [resultFor(item, 0)]);
+    assert.equal(call.method, "GET");
+    assert.equal(call.parsed.pathname, "/works");
+    assert.deepEqual(doiValues(call), ["10.1000/attention"]);
+    return list([resultFor(item, 0)]);
   };
   await h.plugin.start();
   assert.equal(h.column.label, "Cited By");
@@ -508,1098 +593,171 @@ test("a single ID uses the batch API and stores explicit zero without touching i
   assert.equal(display(h, item), "0");
   assert.notEqual(h.column.dataProvider(item), "");
   const saved = JSON.parse(h.notes.get(noteStorePath));
-  assert.equal(saved.source, "semantic-scholar");
+  assert.equal(saved.source, "openalex");
   assert.equal(saved.items["1:ITEM1"].count, 0);
-  assert.equal(saved.items["1:ITEM1"].paperId, undefined);
+  assert.deepEqual(Object.keys(saved.items["1:ITEM1"]).sort(), ["count", "identifiers", "title", "updatedAt"]);
   assert.deepEqual(Object.keys(h.calls.write[0].changes), ["1:ITEM1"]);
   assert.ok(item.reads.every(field => field.toLowerCase() !== "extra"));
   assert.equal(h.calls.alerts.length, 0);
   await h.plugin.stop();
 });
 
-test("501 distinct ID selections split at 500 and preserve each result", async () => {
-  const h = makeHarness();
-  const items = Array.from({ length: 501 }, (_, i) => makeItem("N" + i, {
-    fields: { title: "Paper " + i, DOI: "10.1000/" + i }
-  }));
-  const byDOI = new Map(items.map((item, i) => ["DOI:" + item.fields.DOI, resultFor(item, i, paperID(i + 1))]));
-  h.respond = call => response(200, call.body.ids.map(id => byDOI.get(id)));
+test("legacy Semantic Scholar keys are never read or sent to OpenAlex", async () => {
+  const previousPref = "ssCitationColumn.apiKey";
+  const h = makeHarness({ prefs: new Map([[previousPref, "old-secret"]]) });
+  const item = makeItem();
+  h.respond = () => list([resultFor(item, 5)]);
   await h.plugin.start();
-  await h.plugin.updateItems(items);
-  assert.deepEqual(h.calls.http.map(call => call.body.ids.length), [500, 1]);
-  assert.ok(h.calls.http[1].time - h.calls.http[0].time >= 1000);
-  const saved = JSON.parse(h.notes.get(noteStorePath)).items;
-  for (let i = 0; i < items.length; i++) assert.equal(saved["1:N" + i].count, i);
-  assert.equal(h.calls.alerts.length, 0);
+  await h.plugin.updateItems([item]);
+  assert.equal(display(h, item), "5");
+  assert.equal(h.prefs.get(previousPref), "old-secret");
+  assert.equal(h.calls.prefReads.includes(previousPref), false);
+  assert.ok(!JSON.stringify(h.calls.http).includes("old-secret"));
   await h.plugin.stop();
 });
 
-test("duplicates share a request while library and item cache keys stay distinct", async () => {
+test("duplicate identifiers are looked up once and saved separately for each library", async () => {
+  const first = makeItem(), second = makeItem("ITEM1", { libraryID: 2 });
   const h = makeHarness();
-  const first = makeItem("SAME");
-  const second = makeItem("SAME", { libraryID: 2 });
-  h.respond = call => {
-    assert.equal(call.body.ids.length, 1);
-    return response(200, [resultFor(first, 73)]);
-  };
+  h.respond = () => list([resultFor(first, 28)]);
   await h.plugin.start();
   await h.plugin.updateItems([first, first, second]);
-  const saved = JSON.parse(h.notes.get(noteStorePath)).items;
-  assert.equal(saved["1:SAME"].count, 73);
-  assert.equal(saved["2:SAME"].count, 73);
   assert.equal(h.calls.http.length, 1);
+  assert.deepEqual(doiValues(h.calls.http[0]), [first.fields.DOI]);
+  assert.deepEqual(Object.keys(h.plugin.records).sort(), ["1:ITEM1", "2:ITEM1"]);
+  assert.deepEqual([display(h, first), display(h, second)], ["28", "28"]);
   await h.plugin.stop();
-  const restored = makeHarness({ notes: h.notes });
-  await restored.plugin.start();
-  assert.equal(display(restored, first), "73");
-  assert.equal(display(restored, second), "73");
-  assert.equal(restored.calls.http.length, 0);
-  await restored.plugin.stop();
 });
 
-test("title-only updates search again after a restart and prefer a newly exact record over a former fuzzy match", async () => {
+test("an absent DOI result falls back to the native arXiv ID, then stops at a verified work", async () => {
+  const item = makeItem("PREPRINT", { fields: { url: "https://arxiv.org/abs/1706.03762v1" } });
   const h = makeHarness();
-  const title = "Benchmarking knowledge boundary for large language models: a different perspective on model evaluation";
-  const item = makeItem("TITLE", { fields: { DOI: "", title } });
-  const found = { ...resultFor(item, 30), title: title.replace("models", "model") };
-  h.respond = call => {
-    assert.equal(call.method, "GET");
-    assert.equal(call.parsed.pathname, "/graph/v1/paper/search/match");
-    assert.equal(call.parsed.searchParams.get("query"), title);
-    return response(200, { data: [found] });
-  };
+  const work = resultFor(item, 71);
+  delete work.ids.doi;
+  work.doi = null;
+  h.respond = call => call.filter?.startsWith("arxiv:") ? list([work]) : list([]);
   await h.plugin.start();
   await h.plugin.updateItems([item]);
-  assert.equal(display(h, item), "30");
-  assert.equal(h.plugin.cached(item).paperId, undefined);
-  const firstTime = h.plugin.cached(item).updatedAt;
+  assert.equal(display(h, item), "71");
+  assert.equal(h.calls.http.length, 2);
+  assert.deepEqual(doiValues(h.calls.http[0]), [item.fields.DOI]);
+  assert.match(h.calls.http[1].filter, /^arxiv:.*1706\.03762/);
+  assert.ok(h.calls.http[1].time - h.calls.http[0].time >= 1100);
   await h.plugin.stop();
+});
 
+test("title selection checks the first author before taking the most cited work", async () => {
+  const item = makeItem("TITLE", { fields: { DOI: "" } });
+  const other = makeItem("OTHER", { fields: { DOI: "" },
+    creators: [{ creatorTypeID: 1, firstName: "Jane", lastName: "Doe" }] });
+  const h = makeHarness();
+  h.respond = () => list([resultFor(other, 999), resultFor(item, 6, workID(2)), resultFor(item, 70, workID(3))]);
+  await h.plugin.start();
+  await h.plugin.updateItems([item]);
+  assert.equal(h.calls.http.length, 1);
+  assert.match(h.calls.http[0].filter, /^display_name:/);
+  assert.equal(display(h, item), "70");
+  assert.equal(h.calls.alerts.length, 0);
+  assert.ok(!h.notes.get(noteStorePath).includes(workID(3)));
+  await h.plugin.stop();
+});
+
+test("an ambiguous identifier stops at source verification and never falls through to a title match", async () => {
+  const item = makeItem("CONFLICT", { fields: { conferenceName: "Conference A" } });
+  item.itemType = "conferencePaper";
+  const h = makeHarness();
+  h.respond = () => list([resultFor(item, 1), resultFor(item, 500, workID(2))]);
+  await h.plugin.start();
+  await h.plugin.updateItems([item]);
+  assert.equal(h.calls.http.length, 1);
+  assert.deepEqual(doiValues(h.calls.http[0]), [item.fields.DOI]);
+  assert.equal(display(h, item), "-");
+  assert.equal(h.calls.alerts.length, 1);
+  assert.match(h.calls.alerts[0].message, /source/i);
+  await h.plugin.stop();
+});
+
+test("a publisher URL is matched without disclosing tracking parameters or private URLs", async () => {
+  const url = "https://openreview.net/forum?id=paper";
+  const item = makeItem("CONF", { fields: { DOI: "", url: url + "&secret=abc#tracking" } });
+  const privateItem = makeItem("PRIVATE", { fields: { DOI: "", title: "A different title",
+    url: "https://private.invalid/papers?secret=test" } });
+  const work = { ...resultFor(item, 84), locations: [{ landing_page_url: url, version: "publishedVersion" }] };
+  const h = makeHarness();
+  h.respond = call => call.filter?.startsWith("locations.landing_page_url:")
+    ? list([work]) : list([resultFor(privateItem, 22, workID(2))]);
+  await h.plugin.start();
+  await h.plugin.updateItems([item, privateItem]);
+  assert.equal(h.calls.http.length, 2);
+  assert.ok(h.calls.http[0].filter.includes(url));
+  for (const call of h.calls.http) assert.doesNotMatch(decodeURIComponent(call.url), /secret|tracking|private\.invalid/);
+  assert.deepEqual([display(h, item), display(h, privateItem)], ["84", "22"]);
+  await h.plugin.stop();
+});
+
+test("fallback title search can recover a renamed work after an empty exact title query", async () => {
+  const item = makeItem("TITLE", { fields: { DOI: "", title: "Resa: Efficient reasoning models via SAEs" } });
+  const work = { ...resultFor(item, 21), title: "Resa: Efficient Transparent Reasoning Models via SAEs" };
+  const h = makeHarness();
+  h.respond = call => call.parsed.searchParams.has("search.title") ? list([work]) : list([]);
+  await h.plugin.start();
+  await h.plugin.updateItems([item]);
+  assert.equal(display(h, item), "21");
+  assert.match(h.calls.http[0].filter, /^display_name:/);
+  assert.ok(h.calls.http.at(-1).parsed.searchParams.get("search.title"));
+  assert.equal(h.calls.alerts.length, 0);
+  await h.plugin.stop();
+});
+
+test("confirmed misses persist as dashes and a later refresh clears the marker", async () => {
+  const item = makeItem(), h = makeHarness({ initialNote: seed(item, 17) });
+  h.respond = noTitleCandidate;
+  await h.plugin.start();
+  await h.plugin.updateItems([item]);
+  assert.equal(display(h, item), "-");
+  assert.equal(h.plugin.cached(item).status, "no-match");
+  assert.equal(h.calls.alerts.length, 1);
+  assert.ok(h.calls.alerts[0].message.includes(item.fields.title + ":\n"));
+  await h.plugin.stop();
   const restarted = makeHarness({ notes: h.notes });
-  restarted.clock = h.clock + 5000;
   await restarted.plugin.start();
-  assert.equal(display(restarted, item), "30");
-  assert.equal(restarted.calls.http.length, 0);
-  restarted.respond = call => {
-    assert.equal(call.method, "GET");
-    assert.equal(call.parsed.pathname, "/graph/v1/paper/search/match");
-    assert.equal(call.parsed.searchParams.get("query"), title);
-    return response(200, { data: [{ ...found, citationCount: 31 }, resultFor(item, 70, paperID(2))] });
-  };
+  assert.equal(display(restarted, item), "-");
+  restarted.respond = () => list([resultFor(item, 0)]);
   await restarted.plugin.updateItems([item]);
-  assert.equal(display(restarted, item), "70", "the newly exact title must win over the previous fuzzy record");
-  assert.equal(restarted.plugin.cached(item).paperId, undefined);
-  assert.notEqual(restarted.plugin.cached(item).updatedAt, firstTime);
-  assert.equal(restarted.calls.http.length, 1);
-  assert.equal(restarted.calls.alerts.length, 0);
-  await restarted.plugin.stop();
-});
-
-test("old saved paper IDs are ignored while current DOI and arXiv identifiers retain batch lookup", async () => {
-  const doiItem = makeItem("DOI");
-  const arxivItem = makeItem("ARXIV", { fields: { DOI: "", url: "https://arxiv.org/abs/2512.13961v2" } });
-  const initial = seed(doiItem, 11, paperID(99));
-  Object.assign(initial.items, seed(arxivItem, 12, paperID(98)).items);
-  const h = makeHarness({ initialNote: initial });
-  await h.plugin.start();
-  assert.equal(display(h, doiItem), "11");
-  assert.equal(display(h, arxivItem), "12");
-  assert.equal(h.calls.write.length, 0);
-  h.respond = call => {
-    assert.equal(call.method, "POST");
-    assert.deepEqual(call.body.ids, ["DOI:10.1000/attention", "ARXIV:2512.13961"]);
-    return response(200, [resultFor(doiItem, 21, paperID(1)), resultFor(arxivItem, 22, paperID(2))]);
-  };
-  await h.plugin.updateItems([doiItem, arxivItem]);
-  assert.equal(h.calls.http.length, 1);
-  assert.equal(h.calls.alerts.length, 0);
-  assert.equal(display(h, doiItem), "21");
-  assert.equal(display(h, arxivItem), "22");
-  for (const item of [doiItem, arxivItem]) assert.equal(h.plugin.cached(item).paperId, undefined);
-  await h.plugin.stop();
-});
-
-test("a missing DOI falls back to an arXiv ID before trying title search", async () => {
-  const h = makeHarness();
-  const item = makeItem("ARXIV", {
-    fields: { title: "Olmo 3", DOI: "10.1000/unknown", url: "https://arxiv.org/abs/2512.13961v2" }
-  });
-  h.respond = call => {
-    if (call.body.ids[0].startsWith("DOI:")) return response(200, [null]);
-    assert.deepEqual(call.body.ids, ["ARXIV:2512.13961"]);
-    return response(200, [resultFor(item, 0)]);
-  };
-  await h.plugin.start();
-  await h.plugin.updateItems([item]);
-  assert.equal(h.calls.http.length, 2);
-  assert.equal(display(h, item), "0");
-  assert.equal(h.calls.alerts.length, 0);
-  await h.plugin.stop();
-});
-
-test("NATS-Bench's all-unknown DOI batch falls back to an authenticated, strictly matched title lookup", async () => {
-  const item = makeItem("NATS", {
-    itemTypeID: 8,
-    fields: {
-      title: "NATS-bench: Benchmarking NAS algorithms for architecture topology and size",
-      DOI: "10.1109/TPAMI.2021.3054824", date: "2022-00-00 2022"
-    },
-    creators: [{ creatorTypeID: 8, lastName: "Dong" }]
-  });
-  const found = {
-    paperId: "3259c9ab1714a4cfdf6439cca6bdc5f78d78fda3",
-    title: "NATS-Bench: Benchmarking NAS Algorithms for Architecture Topology and Size",
-    year: 2020, authors: [{ name: "Xuanyi Dong" }], citationCount: 229
-  };
-  const h = makeHarness({ prefs: new Map([[apiKeyPref, "test-nats-key"]]) });
-  h.respond = (call, index) => {
-    assert.equal(call.options.headers["x-api-key"], "test-nats-key");
-    if (index === 0) {
-      assert.equal(call.method, "POST");
-      assert.deepEqual(call.body.ids, ["DOI:10.1109/tpami.2021.3054824"]);
-      return response(400, { error: "No valid paper ids given" });
-    }
-    assert.equal(index, 1, "the rejected batch must not be retried");
-    assert.equal(call.method, "GET");
-    assert.equal(call.parsed.searchParams.get("query"), item.fields.title);
-    assert.equal(display(h, item), "…", "a rejected ID lookup cannot produce a no-match marker");
-    assert.equal(h.calls.write.length, 0);
-    return response(200, { data: [found] });
-  };
-  await h.plugin.start();
-  await h.plugin.updateItems([item]);
-  assert.equal(h.calls.http.length, 2);
-  assert.ok(h.calls.http[1].time - h.calls.http[0].time >= 1100);
-  assert.equal(display(h, item), "229");
-  assert.equal(h.calls.alerts.length, 0);
-  const saved = JSON.parse(h.notes.get(noteStorePath)).items["1:NATS"];
-  assert.equal(saved.paperId, undefined);
-  assert.equal(saved.count, 229);
-  assert.equal(saved.status, undefined);
-  assert.deepEqual(saved.identifiers, ["DOI:10.1109/tpami.2021.3054824"]);
-  await h.plugin.stop();
-});
-
-test("an all-unknown batch resolves each title and only a completed no-match lookup creates a dash", async () => {
-  const found = makeItem("FOUND", { fields: { title: "Found paper", DOI: "10.1000/found" } });
-  const missing = makeItem("MISSING", { fields: { title: "Missing paper", DOI: "10.1000/missing" } });
-  const rejected = makeItem("REJECTED", { fields: { title: "Rejected paper", DOI: "10.1000/rejected" } });
-  const h = makeHarness();
-  h.respond = call => {
-    if (call.method === "POST") {
-      assert.equal(call.body.ids.length, 3);
-      return response(400, { error: "No valid paper ids given" });
-    }
-    const query = call.parsed.searchParams.get("query");
-    if (query === found.fields.title) return response(200, { data: [resultFor(found, 5)] });
-    if (query === missing.fields.title) return noTitleCandidate(call);
-    assert.equal(query, rejected.fields.title);
-    // Even the identical error message on GET remains an item query error.
-    return response(400, { error: "No valid paper ids given" });
-  };
-  await h.plugin.start();
-  await h.plugin.updateItems([found, missing, rejected]);
-  assert.deepEqual(h.calls.http.map(call => call.method), ["POST", "GET", "GET", "GET", "GET"]);
-  for (let i = 1; i < h.calls.http.length; i++) {
-    assert.ok(h.calls.http[i].time - h.calls.http[i - 1].time >= 1100);
-  }
-  assert.equal(display(h, found), "5");
-  assert.equal(display(h, missing), "-");
-  assert.equal(display(h, rejected), "");
-  const saved = JSON.parse(h.notes.get(noteStorePath)).items;
-  assert.equal(saved["1:MISSING"].status, "no-match");
-  assert.equal(saved["1:REJECTED"], undefined);
-  assert.equal(h.calls.alerts.length, 1);
-  assert.ok(h.calls.alerts[0].message.includes("400"));
-  assert.ok(h.calls.alerts[0].message.includes("Updated: 1. Failed: 2."));
-  assert.ok(h.calls.alerts[0].message.includes("\n\nRejected paper:\n"));
-  assert.ok(h.calls.alerts[0].message.includes("Missing paper:\nSemantic Scholar returned no matching paper for this title."));
-  assert.ok(h.calls.errors.some(error => error.message.includes("Missing paper")));
-  await h.plugin.stop();
-});
-
-test("an all-unknown DOI batch still tries the next arXiv identifier before any title lookup", async () => {
-  const item = makeItem("NEXTID", {
-    fields: { DOI: "10.1000/unknown", url: "https://arxiv.org/abs/2009.00437" }
-  });
-  const h = makeHarness();
-  h.respond = (call, index) => {
-    assert.equal(call.method, "POST");
-    if (index === 0) return response(400, { error: "No valid paper ids given" });
-    assert.equal(index, 1);
-    assert.deepEqual(call.body.ids, ["ARXIV:2009.00437"]);
-    return response(200, [resultFor(item, 0)]);
-  };
-  await h.plugin.start();
-  await h.plugin.updateItems([item]);
-  assert.equal(h.calls.http.length, 2);
-  assert.ok(h.calls.http[1].time - h.calls.http[0].time >= 1100);
-  assert.equal(display(h, item), "0");
-  assert.equal(h.calls.alerts.length, 0);
-  await h.plugin.stop();
-});
-
-test("null batch result followed by a missing title result displays a dash while other papers succeed", async () => {
-  const h = makeHarness();
-  const missing = makeItem("MISSING", { fields: { title: "Missing paper", DOI: "10.1000/missing" } });
-  const success = makeItem("FOUND");
-  h.respond = call => call.method === "POST"
-    ? response(200, call.body.ids.map(id => id.endsWith("/missing") ? null : resultFor(success, 18)))
-    : noTitleCandidate(call);
-  await h.plugin.start();
-  await h.plugin.updateItems([missing, success]);
-  assert.equal(display(h, missing), "-");
-  assert.equal(display(h, success), "18");
-  const saved = JSON.parse(h.notes.get(noteStorePath)).items;
-  assert.equal(saved["1:MISSING"].status, "no-match");
-  assert.equal(saved["1:MISSING"].count, undefined);
-  assert.equal(saved["1:MISSING"].paperId, undefined);
-  assert.equal(h.calls.alerts.length, 1);
-  assert.equal(h.calls.errors.length, 1);
-  assert.ok(h.calls.alerts[0].message.includes("Updated: 1. Failed: 1."));
-  assert.ok(h.calls.alerts[0].message.includes("Missing paper:\nSemantic Scholar returned no matching paper for this title."));
-  await h.plugin.stop();
-});
-
-test("missing or invalid citationCount on an exact title never becomes zero or a no-match dash", async () => {
-  for (const invalid of [
-    result => ({ ...result, citationCount: null }),
-    result => ({ ...result, citationCount: -1 }),
-    result => ({ ...result, citationCount: "12" }),
-    result => { const value = { ...result }; delete value.citationCount; return value; }
-  ]) {
-    const h = makeHarness();
-    const item = makeItem("TITLE", { fields: { DOI: "" } });
-    h.respond = () => response(200, { data: [invalid(resultFor(item))] });
-    await h.plugin.start();
-    await h.plugin.updateItems([item]);
-    assert.equal(display(h, item), "");
-    assert.equal(h.calls.write.length, 0);
-    assert.equal(h.calls.alerts.length, 1);
-    await h.plugin.stop();
-  }
-});
-
-test("unmatched title lookups continue to the following title and report the reason after the batch", async () => {
-  const h = makeHarness();
-  const first = makeItem("FAIL", { fields: { title: "No such paper", DOI: "" } });
-  const second = makeItem("SUCCESS", { fields: { DOI: "" } });
-  h.respond = call => call.parsed.searchParams.get("query").includes("No such")
-    ? noTitleCandidate(call) : response(200, { data: [resultFor(second, 55)] });
-  await h.plugin.start();
-  await h.plugin.updateItems([first, second]);
-  assert.equal(h.calls.http.length, 3);
-  assert.equal(display(h, first), "-");
-  assert.equal(display(h, second), "55");
-  assert.equal(h.calls.alerts.length, 1);
-  assert.equal(h.calls.errors.length, 1);
-  assert.ok(h.calls.alerts[0].message.includes("Updated: 1. Failed: 1."));
-  assert.ok(h.calls.alerts[0].message.includes("No such paper:\nSemantic Scholar returned no matching paper for this title."));
-  await h.plugin.stop();
-});
-
-test("item-specific title request errors preserve the old value and continue to the next title", async () => {
-  for (const status of [400, 414, 422]) {
-    const first = makeItem("BADQUERY", { fields: { title: "Rejected title query", DOI: "" } });
-    const second = makeItem("SUCCESS", { fields: { DOI: "" } });
-    const previous = seed(first, 27);
-    const h = makeHarness({ initialNote: previous });
-    h.respond = call => {
-      assert.equal(call.method, "GET", "a legacy saved SS ID must not cause a batch request");
-      if (call.parsed.searchParams.get("query").includes("Rejected")) {
-        return response(status, { error: "Invalid title query" });
-      }
-      return response(200, { data: [resultFor(second, 55, paperID(2))] });
-    };
-    await h.plugin.start();
-    await h.plugin.updateItems([first, second]);
-    assert.equal(h.calls.http.length, 2);
-    assert.equal(display(h, first), "27");
-    assert.equal(display(h, second), "55");
-    const saved = JSON.parse(h.notes.get(noteStorePath)).items;
-    assert.deepEqual(saved["1:BADQUERY"], previous.items["1:BADQUERY"]);
-    assert.equal(saved["1:SUCCESS"].count, 55);
-    assert.equal(h.calls.alerts.length, 1);
-    assert.ok(h.calls.alerts[0].message.includes("Rejected title query"));
-    assert.ok(h.calls.alerts[0].message.includes(String(status)));
-    assert.equal(h.plugin.pending.size, 0);
-    await h.plugin.stop();
-  }
-});
-
-test("no title match displays a dash while retaining the old count, and a successful refresh clears the status", async () => {
-  const item = makeItem();
-  const h = makeHarness({ initialNote: seed(item, 67) });
-  await h.plugin.start();
-  const old = JSON.parse(h.notes.get(noteStorePath)).items["1:ITEM1"];
-  h.respond = call => call.method === "POST" ? response(200, [null]) : noTitleCandidate(call);
-  await h.plugin.updateItems([item]);
-  assert.equal(display(h, item), "-");
-  const marked = JSON.parse(h.notes.get(noteStorePath)).items["1:ITEM1"];
-  assert.equal(marked.status, "no-match");
-  assert.equal(marked.count, old.count);
-  assert.equal(marked.paperId, undefined, "a no-match save must also remove any old SS ID");
-  assert.equal(h.calls.alerts.length, 1);
-  assert.equal(h.calls.errors.length, 1);
-  assert.ok(h.calls.alerts[0].message.includes("Semantic Scholar returned no matching paper for this title."));
-  await h.plugin.stop();
-  const restored = makeHarness({ notes: h.notes });
-  await restored.plugin.start();
-  assert.equal(display(restored, item), "-");
-  assert.equal(restored.plugin.records["1:ITEM1"].count, 67);
-  assert.equal(restored.calls.alerts.length, 0, "loading an existing dash must stay silent");
-  assert.equal(restored.calls.errors.length, 0);
-  const markedNote = restored.notes.get(noteStorePath);
-  restored.respond = () => response(429, {});
-  await restored.plugin.updateItems([item]);
-  assert.equal(display(restored, item), "-", "a later transport error must preserve the prior confirmed status");
-  assert.equal(restored.notes.get(noteStorePath), markedNote);
-  restored.respond = call => {
-    assert.deepEqual(call.body.ids, ["DOI:10.1000/attention"], "retries resolve the current DOI instead of the old SS ID");
-    return response(200, [resultFor(item, 68)]);
-  };
-  await restored.plugin.updateItems([item]);
-  assert.equal(display(restored, item), "68");
-  assert.equal(JSON.parse(restored.notes.get(noteStorePath)).items["1:ITEM1"].count, 68);
-  assert.equal(JSON.parse(restored.notes.get(noteStorePath)).items["1:ITEM1"].status, undefined);
-  await restored.plugin.stop();
-});
-
-test("retrying an old Whats no-match marker accepts the apostrophized title and persists the count", async () => {
-  const title = "Whats in my human feedback? Learning interpretable descriptions of preference data";
-  const item = makeItem("SLMQVQFC", { fields: { title, date: "2026", DOI: "" },
-    creators: [{ creatorTypeID: 8, lastName: "Movva" }], itemTypeID: 8 });
-  // Literal pre-0.3.5 persisted signature, not generated with the new matcher.
-  const old = { version: 1, source: "semantic-scholar", items: { "1:SLMQVQFC": {
-    title: "whats in my human feedback learning interpretable descriptions of preference data",
-    identifiers: [], status: "no-match", updatedAt: "2026-01-01T00:00:00.000Z"
-  } } };
-  const h = makeHarness({ initialNote: old });
-  h.respond = call => {
-    assert.equal(call.method, "GET");
-    assert.equal(call.parsed.searchParams.get("query"), title);
-    return response(200, { data: [{ ...resultFor(item, 30),
-      title: "What's In My Human Feedback? Learning Interpretable Descriptions of Preference Data",
-      year: 2025, authors: [{ name: "Rajiv Movva" }]
-    }] });
-  };
-  await h.plugin.start();
-  assert.equal(display(h, item), "-");
-  assert.equal(h.calls.write.length, 0);
-  await h.plugin.updateItems([item]);
-  assert.equal(display(h, item), "30");
-  assert.equal(h.calls.http.length, 1);
-  assert.equal(h.calls.alerts.length, 0);
-  const saved = JSON.parse(h.notes.get(noteStorePath)).items["1:SLMQVQFC"];
-  assert.equal(saved.status, undefined);
-  assert.equal(saved.count, 30);
-  assert.equal(saved.title, old.items["1:SLMQVQFC"].title, "stored signatures must remain compatible with older devices");
-  await h.plugin.stop();
-  const restarted = makeHarness({ notes: h.notes });
-  await restarted.plugin.start();
-  assert.equal(display(restarted, item), "30");
-  assert.equal(restarted.calls.http.length, 0);
-  await restarted.plugin.stop();
-});
-
-test("old apostrophized title signatures display immediately but refresh by title rather than the saved paper ID", async () => {
-  const item = makeItem("APOSTROP", { fields: { title: "What's in my human feedback?", DOI: "", date: "2026" } });
-  const storedTitle = "what s in my human feedback";
-  const old = { version: 1, source: "semantic-scholar", items: { "1:APOSTROP": {
-    title: storedTitle, identifiers: [], paperId: paperID(55), count: 29,
-    updatedAt: "2026-01-01T00:00:00.000Z"
-  } } };
-  const h = makeHarness({ initialNote: old });
-  h.respond = call => {
-    assert.equal(call.method, "GET");
-    assert.equal(call.parsed.pathname, "/graph/v1/paper/search/match");
-    assert.equal(call.parsed.searchParams.get("query"), item.fields.title);
-    return response(200, { data: [resultFor(item, 30, paperID(56))] });
-  };
-  await h.plugin.start();
-  assert.equal(display(h, item), "29");
-  assert.equal(h.calls.write.length, 0, "upgrade startup must not migrate old notes");
-  await h.plugin.updateItems([item]);
-  assert.equal(display(h, item), "30");
-  assert.equal(h.calls.http.length, 1);
-  assert.equal(h.calls.alerts.length, 0);
-  assert.equal(JSON.parse(h.notes.get(noteStorePath)).items["1:APOSTROP"].title, storedTitle);
-  assert.equal(h.plugin.cached(item).paperId, undefined);
-  item.fields.title = "What's in my human feedback? A survey";
-  assert.equal(display(h, item), "", "substantive title edits still invalidate the signature");
-  assert.equal(h.plugin.cached(item), null);
-  item.fields.title = "What's in my human feedback?";
-  item.fields.DOI = "10.1000/new-identity";
-  assert.equal(display(h, item), "", "new identifiers still invalidate the signature");
-  assert.equal(h.plugin.cached(item), null);
-  await h.plugin.stop();
-});
-
-test("apostrophe-equivalent titles still report ambiguity and count failures without a dash", async () => {
-  const cases = [
-    { change: r => [r, { ...r, paperId: paperID(2) }], message: "Could not uniquely verify" },
-    { change: r => [{ ...r, citationCount: undefined }], message: "no valid citation count" }
-  ];
-  for (const { change, message } of cases) {
-    const item = makeItem("APOSTROP", { fields: { title: "Whats in my human feedback?", date: "2026", DOI: "" },
-      creators: [{ creatorTypeID: 1, lastName: "Movva" }] });
-    const found = { ...resultFor(item, 30), title: "What's in my human feedback?", authors: [{ name: "Rajiv Movva" }] };
-    const h = makeHarness();
-    h.respond = () => response(200, { data: change(found) });
-    await h.plugin.start();
-    await h.plugin.updateItems([item]);
-    assert.equal(display(h, item), "");
-    assert.equal(h.calls.write.length, 0);
-    assert.equal(h.plugin.records["1:APOSTROP"], undefined);
-    assert.equal(h.calls.alerts.length, 1);
-    assert.ok(h.calls.alerts[0].message.includes(message), h.calls.alerts[0].message);
-    assert.ok(!h.calls.alerts[0].message.includes("No title match"));
-    await h.plugin.stop();
-  }
-});
-
-test("confirmed no-match results persist a dash across restart and can be queried again", async () => {
-  for (const kind of ["404", "empty", "different-title", "multiple-titles"]) {
-    const item = makeItem("NOMATCH", { fields: { DOI: "", title: "Resa: Efficient Reasoning Models via SAEs" } });
-    const returnedTitle = "Resa: Transparent Generation Models via SAEs";
-    const otherTitle = "A different paper about reasoning";
-    const candidates = kind === "multiple-titles"
-      ? [{ ...resultFor(item), title: returnedTitle }, { ...resultFor(item, 3, paperID(2)), title: otherTitle }]
-      : [{ ...resultFor(item), title: returnedTitle }, { ...resultFor(item), title: "<span>" + returnedTitle + "</span>" }];
-    const h = makeHarness();
-    h.respond = call => kind === "404" ? noTitleCandidate(call) : response(200, {
-      data: kind === "empty" ? [] : candidates
-    });
-    await h.plugin.start();
-    assert.equal(display(h, item), "");
-    await h.plugin.updateItems([item]);
-    assert.equal(display(h, item), "-", kind);
-    const record = JSON.parse(h.notes.get(noteStorePath)).items["1:NOMATCH"];
-    assert.equal(record.status, "no-match");
-    assert.equal(record.title, match.normalizeTitle(item.fields.title));
-    assert.deepEqual(record.identifiers, []);
-    assert.equal(record.count, undefined);
-    assert.equal(record.paperId, undefined);
-    assert.ok(Number.isFinite(Date.parse(record.updatedAt)));
-    assert.equal(h.calls.alerts.length, 1, kind);
-    assert.equal(h.calls.errors.length, 1, kind);
-    const message = h.calls.alerts[0].message;
-    assert.ok(message.includes(item.fields.title), kind);
-    if (kind === "404" || kind === "empty") {
-      assert.ok(message.includes("Semantic Scholar returned no matching paper for this title."), kind);
-      assert.ok(!message.includes("Returned title"), kind);
-    }
-    else if (kind === "different-title") {
-      assert.ok(message.includes('No title match was found on Semantic Scholar. Returned title: "' + returnedTitle + '".'), kind);
-      assert.ok(!message.includes("Returned titles:"), "duplicate formatting variants must not count as multiple returned titles");
-    }
-    else {
-      assert.ok(message.includes("No title match was found on Semantic Scholar. Returned titles:"));
-      assert.ok(message.includes('"' + returnedTitle + '"'));
-      assert.ok(message.includes('"' + otherTitle + '"'));
-    }
-    await h.plugin.stop();
-
-    const restored = makeHarness({ notes: h.notes });
-    await restored.plugin.start();
-    assert.equal(display(restored, item), "-");
-    assert.equal(restored.calls.http.length, 0);
-    assert.equal(restored.calls.alerts.length, 0);
-    assert.equal(restored.calls.errors.length, 0);
-    restored.respond = call => {
-      assert.equal(call.method, "GET", "a no-match marker must not prevent future title lookup");
-      return response(200, { data: [resultFor(item, 0)] });
-    };
-    await restored.plugin.updateItems([item]);
-    assert.equal(display(restored, item), "0");
-    assert.equal(restored.plugin.records["1:NOMATCH"].status, undefined);
-    assert.equal(JSON.parse(restored.notes.get(noteStorePath)).items["1:NOMATCH"].status, undefined);
-    assert.equal(restored.calls.alerts.length, 0);
-    await restored.plugin.stop();
-  }
-});
-
-test("ambiguity and malformed candidates do not create no-match markers", async () => {
-  const cases = [
-    result => [result, { ...result, paperId: paperID(2) }],
-    result => [result, { ...result, citationCount: result.citationCount + 1 }],
-    () => [null],
-    () => [{}],
-    result => [{ ...result, title: null }],
-    result => [{ ...result, paperId: "invalid" }],
-    result => [{ ...result, paperId: "invalid", title: "Different title" }]
-  ];
-  for (const candidates of cases) {
-    const item = makeItem("UNVERIFIED", { fields: { DOI: "" } });
-    const h = makeHarness();
-    h.respond = () => response(200, { data: candidates(resultFor(item)) });
-    await h.plugin.start();
-    await h.plugin.updateItems([item]);
-    assert.equal(display(h, item), "");
-    assert.equal(h.calls.write.length, 0);
-    assert.equal(h.plugin.records["1:UNVERIFIED"], undefined);
-    assert.equal(h.calls.alerts.length, 1);
-    await h.plugin.stop();
-  }
-});
-
-test("title matching no longer imposes author or year conditions", async () => {
-  const long = "Benchmarking knowledge boundary for large language models: a different perspective on model evaluation";
-  for (const [title, remoteTitle] of [
-    ["Attention Is All You Need", "Attention Is All You Need"],
-    ["Whats in my human feedback?", "What's in my human feedback?"],
-    [long, long.replace("models", "model")]
-  ]) {
-    for (const metadata of [
-      { year: 1900, authors: [{ name: "Someone Unrelated" }] },
-      { year: null, authors: [] }
-    ]) {
-      const item = makeItem("METADATA", { fields: { title, DOI: "", date: "2026" },
-        creators: [{ creatorTypeID: 1, lastName: "Anonymous" }] });
-      const h = makeHarness();
-      h.respond = () => response(200, { data: [{ ...resultFor(item, 96), title: remoteTitle, ...metadata }] });
-      await h.plugin.start();
-      await h.plugin.updateItems([item]);
-      assert.equal(display(h, item), "96");
-      assert.equal(h.calls.alerts.length, 0);
-      assert.equal(h.calls.write.length, 1);
-      await h.plugin.stop();
-    }
-  }
-});
-
-test("one-word tolerance applies when both normalized titles have at least six words", async () => {
-  const five = "one two three four five";
-  const six = five + " six";
-  const seven = six + " seven";
-  const eight = seven + " eight";
-  for (const [title, remoteTitle, accepted] of [
-    [five, five, true],
-    [five, five.replace("five", "other"), false],
-    [five, six, false],
-    [six, five, false],
-    [six, six, true],
-    [six, six.replace("five", "other"), true],
-    [six, seven, true],
-    [seven, six, true],
-    [six, six.replace("five six", "other different"), false],
-    [six, eight, false],
-    ["Resa: Efficient reasoning models via SAEs", "Resa: Transparent reasoning models via SAEs", true],
-    [seven, seven.replace("five", "other"), true],
-    [seven, eight, true],
-    [eight, seven, true],
-    [seven, seven.replace("five six", "other different"), false]
-  ]) {
-    const item = makeItem("BOUNDARY", { fields: { title, DOI: "" } });
-    const h = makeHarness();
-    h.respond = () => response(200, { data: [{ ...resultFor(item, 7), title: remoteTitle }] });
-    await h.plugin.start();
-    await h.plugin.updateItems([item]);
-    assert.equal(display(h, item), accepted ? "7" : "-", title + " / " + remoteTitle);
-    assert.equal(h.calls.http.length, 1, "matching changes do not add a new search endpoint");
-    assert.equal(h.calls.alerts.length, accepted ? 0 : 1);
-    assert.equal(h.plugin.records["1:BOUNDARY"].status, accepted ? undefined : "no-match");
-    await h.plugin.stop();
-  }
-});
-
-test("Resa's six-word variant replaces a prior dash through relevance search after title-match 404", async () => {
-  const title = "Resa: Efficient reasoning models via SAEs";
-  const item = makeItem("5DHD3373", { fields: { title, DOI: "", date: "2026" } });
-  const found = { ...resultFor(item, 4), title: "Resa: Transparent Reasoning Models via SAEs" };
-  const h = makeHarness();
-  h.respond = call => {
-    assert.equal(call.method, "GET");
-    assert.ok([title, title.split(":").slice(1).join(":").trim()].includes(call.parsed.searchParams.get("query")));
-    return noTitleCandidate(call);
-  };
-  await h.plugin.start();
-  await h.plugin.updateItems([item]);
-  assert.equal(display(h, item), "-", "a relaxed matcher cannot invent a missing candidate");
-  const missingTime = h.plugin.cached(item).updatedAt;
-  assert.equal(h.calls.http.length, 3);
-  assert.equal(h.calls.alerts.length, 1);
-  await h.plugin.stop();
-
-  const restored = makeHarness({ notes: h.notes });
-  restored.clock = h.clock + 5000;
-  await restored.plugin.start();
-  assert.equal(display(restored, item), "-");
-  restored.respond = call => {
-    assert.equal(call.method, "GET");
-    assert.equal(call.parsed.searchParams.get("query"), title);
-    if (call.parsed.pathname === "/graph/v1/paper/search/match") return response(404, {});
-    assert.equal(call.parsed.pathname, "/graph/v1/paper/search");
-    assert.equal(call.parsed.searchParams.get("limit"), "100");
-    assert.equal(call.parsed.searchParams.get("fields"), "title,year,authors,citationCount");
-    return response(200, { total: 2, offset: 0, data: [
-      { ...found, paperId: paperID(88), title: "Unrelated search result" }, found
-    ] });
-  };
-  await restored.plugin.updateItems([item]);
-  assert.equal(display(restored, item), "4");
-  assert.equal(restored.calls.http.length, 2);
-  assert.equal(restored.calls.alerts.length, 0);
-  const saved = restored.plugin.cached(item);
-  assert.equal(saved.title, match.normalizeTitle(title));
-  assert.deepEqual(saved.identifiers, []);
-  assert.equal(saved.paperId, undefined);
-  assert.equal(saved.status, undefined);
-  assert.notEqual(saved.updatedAt, missingTime);
-  assert.equal(item.fields.title, title);
-  await restored.plugin.stop();
-});
-
-test("Ohana's four-edit candidate is found by subtitle relevance search after both full-title searches are empty", async () => {
-  const title = "The agent ohana: Designing unified data and training pipeline for effective agent learning";
-  const item = makeItem("6TWA8LVK", { fields: { title, DOI: "", date: "2024" } });
-  const initial = { version: 1, source: "semantic-scholar", items: { "1:6TWA8LVK": {
-    title: match.normalizeTitle(title), identifiers: [], status: "no-match",
-    updatedAt: "2026-01-01T00:00:00.000Z"
-  } } };
-  const found = { ...resultFor(item, 58),
-    title: "AgentOhana: Design Unified Data and Training Pipeline for Effective Agent Learning" };
-  const h = makeHarness({ initialNote: initial });
-  h.respond = call => {
-    assert.equal(call.method, "GET");
-    assert.ok([title, title.split(":").slice(1).join(":").trim()].includes(call.parsed.searchParams.get("query")));
-    return noTitleCandidate(call);
-  };
-  await h.plugin.start();
-  assert.equal(display(h, item), "-");
-  await h.plugin.updateItems([item]);
-  assert.equal(display(h, item), "-", "four-edit matching still requires a returned candidate");
-  assert.equal(h.calls.alerts.length, 1);
-  assert.ok(h.calls.alerts[0].message.includes("returned no matching paper"));
-  const missingTime = h.plugin.cached(item).updatedAt;
-  h.respond = call => {
-    assert.equal(call.method, "GET");
-    const query = call.parsed.searchParams.get("query");
-    if (call.parsed.pathname === "/graph/v1/paper/search/match") {
-      assert.equal(query, title);
-      return response(404, {});
-    }
-    if (query === title) return response(200, { total: 0, offset: 0 });
-    assert.equal(query, "Designing unified data and training pipeline for effective agent learning");
-    assert.equal(call.parsed.pathname, "/graph/v1/paper/search");
-    assert.equal(call.parsed.searchParams.get("limit"), "100");
-    assert.equal(call.parsed.searchParams.get("fields"), "title,year,authors,citationCount");
-    return response(200, { total: 2, offset: 0, data: [
-      { ...found, paperId: paperID(88), title: "Unrelated search result" }, found
-    ] });
-  };
-  await h.plugin.updateItems([item]);
-  assert.equal(display(h, item), "58");
-  assert.equal(h.calls.http.length, 6);
-  assert.equal(h.calls.alerts.length, 1, "a successful four-edit match adds no error");
-  const saved = h.plugin.cached(item);
-  assert.equal(saved.title, match.normalizeTitle(title));
-  assert.deepEqual(saved.identifiers, []);
-  assert.equal(saved.paperId, undefined);
-  assert.equal(saved.status, undefined);
-  assert.notEqual(saved.updatedAt, missingTime);
-  assert.equal(item.fields.title, title);
-  await h.plugin.stop();
-});
-
-test("empty title-match results use one paced authenticated relevance page and share it across duplicate titles", async () => {
-  const title = "One-two three–four five—six seven";
-  const first = makeItem("FALLONE", { fields: { title, DOI: "" } });
-  const second = makeItem("FALLTWO", { fields: { title, DOI: "" } });
-  const h = makeHarness({ prefs: new Map([[apiKeyPref, "  fake-fallback-key  "]]) });
-  const candidates = Array.from({ length: 99 }, (_, index) => ({
-    ...resultFor(first, index, paperID(index + 2)), title: "Unrelated result " + index
-  }));
-  candidates.push(resultFor(first, 0));
-  h.respond = call => {
-    assert.equal(call.options.headers["x-api-key"], "fake-fallback-key");
-    assert.ok(!call.url.includes("fake-fallback-key"));
-    assert.equal(call.body, undefined);
-    if (call.parsed.pathname === "/graph/v1/paper/search/match") {
-      assert.equal(call.parsed.searchParams.get("query"), title);
-      return response(200, { data: [] });
-    }
-    assert.equal(call.parsed.pathname, "/graph/v1/paper/search");
-    assert.equal(call.parsed.searchParams.get("query"), "One two three four five six seven");
-    assert.equal(call.parsed.searchParams.get("limit"), "100");
-    assert.equal(call.parsed.searchParams.get("fields"), "title,year,authors,citationCount");
-    assert.equal(call.parsed.searchParams.get("offset"), null);
-    return response(200, { total: 2854, offset: 0, next: 100, data: candidates });
-  };
-  await h.plugin.start();
-  await h.plugin.updateItems([first, second]);
-  assert.equal(h.calls.http.length, 2, "only one bounded relevance page is fetched and duplicate titles share the result");
-  assert.ok(h.calls.http[1].time - h.calls.http[0].time >= 1100);
-  assert.equal(display(h, first), "0");
-  assert.equal(display(h, second), "0");
-  assert.equal(h.calls.alerts.length, 0);
-  for (const item of [first, second]) {
-    assert.equal(h.plugin.cached(item).paperId, undefined);
-    assert.equal(h.plugin.cached(item).title, match.normalizeTitle(title));
-  }
-  await h.plugin.stop();
-});
-
-test("subtitle refinement is bounded to a nonempty suffix after the first colon and only follows empty full-title results", async () => {
-  for (const { title, subtitle, fullCandidate } of [
-    { title: "A title without any colon" },
-    { title: "A title with an empty suffix:" },
-    { title: "A title with an empty suffix：" },
-    { title: "Prefix: A subtitle with useful words", subtitle: "A subtitle with useful words" },
-    { title: "Prefix：A subtitle: with an internal colon", subtitle: "A subtitle: with an internal colon" },
-    { title: "Prefix: A subtitle with useful words", fullCandidate: true }
-  ]) {
-    const item = makeItem("SUBBOUND", { fields: { title, DOI: "" } });
-    const h = makeHarness();
-    h.respond = call => {
-      if (call.parsed.pathname === "/graph/v1/paper/search/match") return response(404, {});
-      const data = fullCandidate ? [{ ...resultFor(item), title: "Unrelated candidate" }] : [];
-      return response(200, { total: data.length, offset: 0, data });
-    };
-    await h.plugin.start();
-    await h.plugin.updateItems([item]);
-    const expected = [title, title, ...(subtitle ? [subtitle] : [])];
-    assert.deepEqual(h.calls.http.map(call => call.parsed.searchParams.get("query")), expected);
-    assert.equal(display(h, item), "-");
-    assert.equal(h.calls.alerts.length, 1);
-    await h.plugin.stop();
-  }
-});
-
-test("subtitle queries retrieve candidates but verification always uses the full local title", async () => {
-  const title = "Two Brands：one two three four five six";
-  const subtitle = "one two three four five six";
-  const first = makeItem("SUBFULL", { fields: { title, DOI: "" } });
-  const duplicate = makeItem("SUBDUP", { fields: { title, DOI: "" } });
-  const h = makeHarness();
-  let candidate = { ...resultFor(first, 99), title: subtitle };
-  h.respond = call => {
-    if (call.parsed.pathname === "/graph/v1/paper/search/match") return response(404, {});
-    const query = call.parsed.searchParams.get("query");
-    if (query === title) return response(200, { total: 0, offset: 0, data: [] });
-    assert.equal(query, subtitle);
-    return response(200, { total: 1, offset: 0, data: [candidate] });
-  };
-  await h.plugin.start();
-  await h.plugin.updateItems([first, duplicate]);
-  assert.equal(h.calls.http.length, 3, "duplicate local titles share all three query stages");
-  assert.equal(display(h, first), "-", "a subtitle-exact candidate still differs too much from the original local title");
-  assert.equal(display(h, duplicate), "-");
-  candidate = resultFor(first, 0);
-  await h.plugin.updateItems([first]);
-  assert.equal(h.calls.http.length, 6);
-  assert.equal(display(h, first), "0");
-  assert.equal(h.plugin.cached(first).title, match.normalizeTitle(title));
-  assert.equal(h.plugin.cached(first).paperId, undefined);
-  for (let i = 1; i < h.calls.http.length; i++) {
-    assert.ok(h.calls.http[i].time - h.calls.http[i - 1].time >= 1100);
-  }
-  await h.plugin.stop();
-});
-
-test("failed relevance lookups never convert old counts or times to a no-match result", async () => {
-  const cases = [
-    { status: 404, value: {}, attempts: 1 },
-    { status: 429, value: {}, attempts: 5 },
-    { status: 401, value: {}, attempts: 1 },
-    { status: 403, value: {}, attempts: 1 },
-    { status: 503, value: {}, attempts: 3 },
-    { status: 200, value: null, attempts: 1 },
-    { status: 200, value: {}, attempts: 1 },
-    { status: 200, value: { total: "0", offset: 0 }, attempts: 1 },
-    { status: 200, value: { total: 0, offset: 0, data: null }, attempts: 1 },
-    { status: 200, value: { data: {} }, attempts: 1 },
-    { status: 200, value: { data: [null] }, attempts: 1 }
-  ];
-  for (const subtitleStage of [false, true]) for (const { status, value, attempts } of cases) {
-    const item = makeItem("FAILFALL", { fields: { DOI: "", ...(subtitleStage ? { title: "Prefix: Attention Is All You Need" } : {}) } });
-    const initial = seed(item, 43);
-    const h = makeHarness({ initialNote: initial });
-    h.respond = call => {
-      if (call.parsed.pathname === "/graph/v1/paper/search/match") return response(404, {});
-      if (subtitleStage && call.parsed.searchParams.get("query") === item.fields.title) {
-        return response(200, { total: 0, offset: 0, data: [] });
-      }
-      return response(status, value);
-    };
-    await h.plugin.start();
-    await h.plugin.updateItems([item]);
-    assert.equal(h.calls.http.length, 1 + Number(subtitleStage) + attempts, String(status));
-    assert.equal(h.calls.write.length, 0, String(status));
-    assert.equal(display(h, item), "43", String(status));
-    assert.deepEqual(h.plugin.cached(item), initial.items["1:FAILFALL"]);
-    assert.equal(h.calls.alerts.length, 1);
-    assert.ok(!h.calls.alerts[0].message.includes("returned no matching paper"));
-    if (status !== 200) assert.ok(h.calls.alerts[0].message.includes(String(status)));
-    await h.plugin.stop();
-  }
-});
-
-test("rejected relevance queries skip the item and continue without overwriting its saved result", async () => {
-  for (const subtitleStage of [false, true]) for (const status of [400, 414, 422]) {
-    const first = makeItem("RELFALL", { fields: { title: subtitleStage ? "Prefix: Rejected fallback title" : "Rejected fallback title", DOI: "" } });
-    const second = makeItem("NEXTFALL", { fields: { title: "Next successful title", DOI: "" } });
-    const initial = seed(first, 33);
-    const h = makeHarness({ initialNote: initial });
-    h.respond = call => {
-      if (call.parsed.searchParams.get("query") === second.fields.title) {
-        assert.equal(call.parsed.pathname, "/graph/v1/paper/search/match");
-        return response(200, { data: [resultFor(second, 19, paperID(2))] });
-      }
-      if (call.parsed.pathname === "/graph/v1/paper/search/match") return response(404, {});
-      if (subtitleStage && call.parsed.searchParams.get("query") === first.fields.title) {
-        return response(200, { total: 0, offset: 0, data: [] });
-      }
-      return response(status, { error: "Rejected query" });
-    };
-    await h.plugin.start();
-    await h.plugin.updateItems([first, second]);
-    assert.equal(h.calls.http.length, 3 + Number(subtitleStage));
-    assert.equal(display(h, first), "33");
-    assert.deepEqual(h.plugin.cached(first), initial.items["1:RELFALL"]);
-    assert.equal(display(h, second), "19");
-    assert.equal(h.calls.alerts.length, 1);
-    assert.ok(h.calls.alerts[0].message.includes(first.fields.title + ":\n"));
-    assert.ok(h.calls.alerts[0].message.includes(String(status)));
-    await h.plugin.stop();
-  }
-});
-
-test("relevance candidates keep exact priority and never resolve conflicting fuzzy records by rank", async () => {
-  const title = "one two three four five six seven eight nine ten eleven twelve thirteen";
-  const item = makeItem("RELAMBIG", { fields: { title, DOI: "" } });
-  const initial = seed(item, 17);
-  const fuzzy = { ...resultFor(item, 7, paperID(2)), title: title.replace("one two three four", "a b c d") };
-  const other = { ...resultFor(item, 8, paperID(3)), title: title.replace("one two three", "a b c") };
-  const h = makeHarness({ initialNote: initial });
-  let candidates = [fuzzy, other];
-  h.respond = call => call.parsed.pathname === "/graph/v1/paper/search/match"
-    ? response(404, {}) : response(200, { total: candidates.length, offset: 0, data: candidates });
-  await h.plugin.start();
-  await h.plugin.updateItems([item]);
-  assert.equal(h.calls.http.length, 2);
-  assert.equal(h.calls.write.length, 0);
-  assert.deepEqual(h.plugin.cached(item), initial.items["1:RELAMBIG"]);
-  assert.ok(h.calls.alerts[0].message.includes("Could not uniquely verify"));
-  candidates = [fuzzy, other, resultFor(item, 0, paperID(4))];
-  await h.plugin.updateItems([item]);
-  assert.equal(h.calls.http.length, 4);
-  assert.equal(display(h, item), "0");
-  assert.equal(h.plugin.cached(item).paperId, undefined);
-  assert.equal(h.calls.alerts.length, 1);
-  await h.plugin.stop();
-});
-
-test("nonempty title-match responses are verified without a relevance fallback", async () => {
-  const item = makeItem("PRIMARY", { fields: { DOI: "" } });
-  for (const candidates of [
-    [resultFor(item, 5)],
-    [{ ...resultFor(item), title: "Entirely unrelated paper" }],
-    [resultFor(item, 5), resultFor(item, 5, paperID(2))],
-    [{ ...resultFor(item), citationCount: null }],
-    [null]
-  ]) {
-    const h = makeHarness();
-    h.respond = call => {
-      assert.equal(call.parsed.pathname, "/graph/v1/paper/search/match");
-      return response(200, { data: candidates });
-    };
-    await h.plugin.start();
-    await h.plugin.updateItems([item]);
-    assert.equal(h.calls.http.length, 1);
-    await h.plugin.stop();
-  }
-});
-
-test("relevance no-match diagnostics preview only three distinct titles", async () => {
-  const item = makeItem("PREVIEW", { fields: { DOI: "" } });
-  const candidates = Array.from({ length: 100 }, (_, index) => ({
-    ...resultFor(item, index, paperID(index + 1)), title: "Unrelated fallback candidate " + index
-  }));
-  const h = makeHarness();
-  h.respond = call => call.parsed.pathname === "/graph/v1/paper/search/match"
-    ? response(404, {}) : response(200, { total: 500, offset: 0, next: 100, data: candidates });
-  await h.plugin.start();
-  await h.plugin.updateItems([item]);
-  assert.equal(display(h, item), "-");
-  const message = h.calls.alerts[0].message;
-  assert.ok(message.includes('"Unrelated fallback candidate 0"'));
-  assert.ok(message.includes('"Unrelated fallback candidate 2"'));
-  assert.ok(!message.includes('"Unrelated fallback candidate 3"'));
-  assert.ok(message.includes("97 more titles"));
-  await h.plugin.stop();
-});
-
-test("only local titles with thirteen words receive the four-edit lookup allowance", async () => {
-  const twelve = "one two three four five six seven eight nine ten eleven twelve";
-  const thirteen = twelve + " thirteen";
-  const fourChanges = title => title.replace("one two three four", "alpha beta gamma delta");
-  const fiveChanges = title => title.replace("one two three four five", "alpha beta gamma delta epsilon");
-  for (const [title, remoteTitle, accepted] of [
-    [twelve, fourChanges(twelve), false],
-    [thirteen, fourChanges(thirteen), true],
-    [thirteen, fiveChanges(thirteen), false],
-    [twelve, twelve + " alpha beta gamma delta", false]
-  ]) {
-    const item = makeItem("FOUREDIT", { fields: { title, DOI: "" } });
-    const h = makeHarness();
-    h.respond = () => response(200, { data: [{ ...resultFor(item, 7), title: remoteTitle }] });
-    await h.plugin.start();
-    await h.plugin.updateItems([item]);
-    assert.equal(display(h, item), accepted ? "7" : "-", title + " / " + remoteTitle);
-    assert.equal(h.calls.http.length, 1);
-    assert.equal(h.calls.alerts.length, accepted ? 0 : 1);
-    assert.equal(h.plugin.cached(item).paperId, undefined);
-    assert.equal(h.plugin.cached(item).status, accepted ? undefined : "no-match");
-    await h.plugin.stop();
-  }
-});
-
-test("ambiguous four-edit results preserve old data while an exact candidate takes priority", async () => {
-  const title = "one two three four five six seven eight nine ten eleven twelve thirteen";
-  const item = makeItem("FOURPREF", { fields: { title, DOI: "" } });
-  const h = makeHarness({ initialNote: seed(item, 17) });
-  const first = { ...resultFor(item, 30), title: title.replace("one two three four", "alpha beta gamma delta") };
-  const second = { ...resultFor(item, 31, paperID(2)), title: title.replace("ten eleven twelve thirteen", "alpha beta gamma delta") };
-  h.respond = () => response(200, { data: [first, second] });
-  await h.plugin.start();
-  const before = h.notes.get(noteStorePath);
-  await h.plugin.updateItems([item]);
-  assert.equal(display(h, item), "17");
-  assert.equal(h.notes.get(noteStorePath), before);
-  assert.equal(h.calls.write.length, 0);
-  assert.equal(h.calls.alerts.length, 1);
-  assert.ok(h.calls.alerts[0].message.includes("Could not uniquely verify"));
-  h.respond = () => response(200, { data: [first, resultFor(item, 90, paperID(3)), second] });
-  await h.plugin.updateItems([item]);
-  assert.equal(display(h, item), "90");
-  assert.equal(h.calls.alerts.length, 1);
-  assert.equal(h.calls.write.length, 1);
-  assert.equal(h.plugin.cached(item).paperId, undefined);
-  await h.plugin.stop();
-});
-
-test("Trial and error's ten-word title replaces a dash after an unrecognized DOI falls back to its one-word variant", async () => {
-  const title = "Trial and error: Exploration-based trajectory optimization of LLM agents";
-  const doi = "10.18653/v1/2024.acl-long.409";
-  const item = makeItem("VPHHNQ6M", { fields: { title, DOI: doi, date: "2024" } });
-  const initial = { version: 1, source: "semantic-scholar", items: { "1:VPHHNQ6M": {
-    title: match.normalizeTitle(title), identifiers: ["DOI:" + doi], status: "no-match",
-    updatedAt: "2026-01-01T00:00:00.000Z"
-  } } };
-  const found = { ...resultFor(item, 229), title: title.replace(" of ", " for ") };
-  const h = makeHarness({ initialNote: initial });
-  h.respond = call => {
-    if (call.method === "POST") {
-      assert.deepEqual(call.body.ids, ["DOI:" + doi]);
-      return response(400, { error: "No valid paper ids given" });
-    }
-    assert.equal(call.parsed.pathname, "/graph/v1/paper/search/match");
-    assert.equal(call.parsed.searchParams.get("query"), title);
-    return response(200, { data: [found] });
-  };
-  await h.plugin.start();
-  assert.equal(display(h, item), "-");
-  await h.plugin.updateItems([item]);
-  assert.equal(display(h, item), "229");
-  assert.equal(h.calls.http.length, 2);
-  assert.equal(h.calls.alerts.length, 0);
-  const saved = h.plugin.cached(item);
-  assert.equal(saved.title, initial.items["1:VPHHNQ6M"].title);
-  assert.deepEqual(saved.identifiers, ["DOI:" + doi]);
-  assert.equal(saved.paperId, undefined);
-  assert.equal(saved.status, undefined);
-  assert.notEqual(saved.updatedAt, initial.items["1:VPHHNQ6M"].updatedAt);
-  assert.equal(item.fields.title, title);
-  await h.plugin.stop();
-});
-
-test("a long one-word match replaces a dash with zero while preserving the local signature and identifiers", async () => {
-  const title = "Benchmarking knowledge boundary for large language models: a different perspective on model evaluation";
-  const item = makeItem("LONGZERO", { fields: { title, DOI: "10.1000/local", date: "2024" } });
-  const initial = { version: 1, source: "semantic-scholar", items: { "1:LONGZERO": {
-    title: match.normalizeTitle(title), identifiers: ["DOI:10.1000/local"], status: "no-match",
-    updatedAt: "2026-01-01T00:00:00.000Z"
-  } } };
-  const found = { ...resultFor(item, 0, paperID(9)), title: title.replace("models", "model"),
-    year: 1900, authors: [{ name: "Different Author" }] };
-  const h = makeHarness({ initialNote: initial });
-  h.respond = call => call.method === "POST" ? response(200, [null]) : response(200, { data: [found] });
-  await h.plugin.start();
-  assert.equal(display(h, item), "-");
-  await h.plugin.updateItems([item]);
-  assert.equal(display(h, item), "0");
-  assert.equal(h.calls.alerts.length, 0);
-  const saved = JSON.parse(h.notes.get(noteStorePath)).items["1:LONGZERO"];
-  assert.equal(saved.title, initial.items["1:LONGZERO"].title);
-  assert.notEqual(saved.title, match.normalizeTitle(found.title));
-  assert.deepEqual(saved.identifiers, ["DOI:10.1000/local"]);
-  assert.equal(saved.paperId, undefined);
-  assert.equal(saved.status, undefined);
-  assert.equal(item.fields.title, title);
-  await h.plugin.stop();
-  const restarted = makeHarness({ notes: h.notes });
-  await restarted.plugin.start();
   assert.equal(display(restarted, item), "0");
-  restarted.respond = call => {
-    assert.equal(call.method, "POST");
-    assert.deepEqual(call.body.ids, ["DOI:10.1000/local"]);
-    return response(200, [{ ...found, citationCount: 1 }]);
-  };
-  await restarted.plugin.updateItems([item]);
-  assert.equal(display(restarted, item), "1");
-  assert.equal(restarted.calls.http.length, 1);
+  assert.equal(restarted.plugin.cached(item).status, undefined);
   await restarted.plugin.stop();
 });
 
-test("long approximate matches with invalid counts or ambiguous records remain failures rather than dashes", async () => {
-  const title = "one two three four five six seven eight nine ten eleven";
-  const cases = [
-    { candidates: r => [{ ...r, citationCount: undefined }], message: "no valid citation count" },
-    { candidates: r => [r, { ...r, title: title.replace("six", "different"), paperId: paperID(2) }], message: "Could not uniquely verify" },
-    { candidates: r => [r, { ...r, citationCount: r.citationCount + 1 }], message: "Could not uniquely verify" }
-  ];
-  for (const { candidates, message } of cases) {
-    const item = makeItem("FUZZYERR", { fields: { title, DOI: "" } });
-    const h = makeHarness();
-    const found = { ...resultFor(item, 8), title: title.replace("five", "other") };
-    h.respond = () => response(200, { data: candidates(found) });
-    await h.plugin.start();
-    await h.plugin.updateItems([item]);
-    assert.equal(display(h, item), "");
-    assert.equal(h.calls.write.length, 0);
-    assert.equal(h.plugin.records["1:FUZZYERR"], undefined);
-    assert.equal(h.calls.alerts.length, 1);
-    assert.ok(h.calls.alerts[0].message.includes(message), h.calls.alerts[0].message);
-    assert.ok(!h.calls.alerts[0].message.includes("No title match"));
-    await h.plugin.stop();
-  }
+test("multiple failed titles share one report with each error on its own line", async () => {
+  const h = makeHarness();
+  const papers = ["Short paper", "Other paper"].map((title, i) =>
+    makeItem("PAPER" + i, { fields: { DOI: "", title } }));
+  h.respond = noTitleCandidate;
+  await h.plugin.start();
+  await h.plugin.updateItems(papers);
+  assert.deepEqual(papers.map(item => display(h, item)), ["-", "-"]);
+  assert.equal(h.calls.alerts.length, 1);
+  assert.match(h.calls.alerts[0].message, /Short paper:\n[^\n]+\n\nOther paper:\n[^\n]+$/);
+  await h.plugin.stop();
 });
 
-test("title API and network failures never create a dash for new or previously counted items", async () => {
-  for (const previousCount of [undefined, 17]) {
-    for (const failure of [400, 401, 403, 414, 422, 429, 500, "network", "malformed"]) {
-      const item = makeItem("ERROR", { fields: { DOI: "" } });
-      const h = makeHarness({ initialNote: previousCount === undefined ? undefined : seed(item, previousCount) });
-      h.respond = call => {
-        assert.equal(call.method, "GET", "old SS IDs must not be tried before a fresh title search");
-        assert.equal(call.parsed.searchParams.get("query"), item.fields.title);
-        if (failure === "network") throw new Error("Network unavailable");
-        return failure === "malformed" ? response(200, { data: {} }) : response(failure, {});
-      };
-      await h.plugin.start();
-      const old = h.notes.get(noteStorePath);
-      await h.plugin.updateItems([item]);
-      assert.equal(display(h, item), previousCount === undefined ? "" : String(previousCount), String(failure));
-      assert.equal(h.calls.write.length, 0);
-      assert.equal(h.notes.get(noteStorePath), old);
-      if (previousCount !== undefined) {
-        assert.deepEqual(h.plugin.cached(item), seed(item, previousCount).items["1:ERROR"],
-          "failed fresh searches must keep the prior count and update time");
-      }
-      assert.equal(h.calls.alerts.length, 1);
-      await h.plugin.stop();
-    }
+test("broken or incomplete OpenAlex replies cannot clear a previous count", async () => {
+  const item = makeItem();
+  for (const reply of [
+    list([resultFor(item, -1)]), list([resultFor(item, null)]),
+    response(200, { meta: { count: 0, timed_out: true }, results: [] }),
+    response(200, { meta: { count: 1, timed_out: false }, results: [] }),
+    response(200, { meta: { count: 1, timed_out: false }, results: null })
+  ]) {
+    const h = makeHarness({ initialNote: seed(item, 20) });
+    h.respond = () => reply;
+    await h.plugin.start();
+    await h.plugin.updateItems([item]);
+    assert.equal(display(h, item), "20");
+    assert.equal(h.calls.write.length, 0);
+    assert.equal(h.calls.alerts.length, 1);
+    await h.plugin.stop();
   }
 });
 
@@ -1607,7 +765,7 @@ test("changed identities invalidate no-match markers without changing stored pap
   for (const fields of [{ title: "A Changed Title" }, { DOI: "10.1000/changed" }]) {
     const item = makeItem("CHANGED", { fields: { DOI: "" } });
     const h = makeHarness();
-    h.respond = () => response(200, { data: [] });
+    h.respond = () => list([]);
     await h.plugin.start();
     await h.plugin.updateItems([item]);
     assert.equal(display(h, item), "-");
@@ -1622,7 +780,7 @@ test("changed identities invalidate no-match markers without changing stored pap
 test("failed no-match writes and edits during lookup cannot replace existing values", async () => {
   const item = makeItem("WRITEFAIL", { fields: { DOI: "" } });
   const h = makeHarness({ initialNote: seed(item, 67), writeError: new Error("Disk full") });
-  h.respond = call => call.method === "POST" ? response(200, [null]) : response(200, { data: [] });
+  h.respond = noTitleCandidate;
   await h.plugin.start();
   const before = h.notes.get(noteStorePath);
   await h.plugin.updateItems([item]);
@@ -1640,7 +798,7 @@ test("failed no-match writes and edits during lookup cannot replace existing val
   const update = late.plugin.updateItems([changed]);
   await tick();
   changed.fields.title = "A different paper";
-  gate.resolve(response(200, { data: [] }));
+  gate.resolve(list([]));
   await update;
   assert.equal(display(late, changed), "");
   assert.equal(late.calls.write.length, 0);
@@ -1653,8 +811,8 @@ test("changed title or native DOI invalidates display and refresh resolves the c
     const item = makeItem("ITEM1", { fields: changes });
     const h = makeHarness({ initialNote: seed(oldItem, 67) });
     h.respond = call => {
-      assert.notEqual(call.body.ids[0], paperID(1));
-      return response(200, [resultFor(item, 10, paperID(2))]);
+      assert.deepEqual(doiValues(call), [item.fields.DOI]);
+      return list([resultFor(item, 10, workID(2))]);
     };
     await h.plugin.start();
     assert.equal(display(h, item), "");
@@ -1668,15 +826,33 @@ test("shuffled batch rows cannot assign one paper's count to another paper", asy
   const h = makeHarness();
   const first = makeItem("FIRST", { fields: { title: "First", DOI: "10.1000/first" } });
   const second = makeItem("SECOND", { fields: { title: "Second", DOI: "10.1000/second" } });
-  h.respond = call => call.method === "POST"
-    ? response(200, [resultFor(second, 22, paperID(2)), resultFor(first, 11)])
+  h.respond = call => call.filter?.startsWith("doi:")
+    ? list([resultFor(second, 22, workID(2)), resultFor(first, 11)])
     : noTitleCandidate(call);
   await h.plugin.start();
   await h.plugin.updateItems([first, second]);
   const a = display(h, first), b = display(h, second);
-  assert.ok(a === "-" || Number(a) === 11);
-  assert.ok(b === "-" || Number(b) === 22);
+  assert.equal(a, "11");
+  assert.equal(b, "22");
   await h.plugin.stop();
+});
+
+test("OpenAlex daily budget exhaustion stops immediately with or without a configured key", async () => {
+  for (const key of ["", "fake-budget-key"]) {
+    const item = makeItem();
+    const h = makeHarness({ prefs: new Map([[apiKeyPref, key]]), initialNote: seed(item, 10) });
+    h.respond = () => response(429, { reason: "daily_budget", message: "Key: " + key }, "120");
+    await h.plugin.start();
+    await h.plugin.updateItems([item]);
+    assert.equal(h.calls.http.length, 1);
+    assert.equal(h.calls.delays.length, 0);
+    assert.equal(h.calls.write.length, 0);
+    assert.equal(display(h, item), "10");
+    assert.equal(h.calls.alerts.length, 1);
+    assert.match(h.calls.alerts[0].message, /daily budget/i);
+    assert.doesNotMatch(h.calls.alerts[0].message, /fake-budget-key/);
+    await h.plugin.stop();
+  }
 });
 
 test("persistent 429 retries a bounded number of times then stops the entire selection", async () => {
@@ -1689,13 +865,13 @@ test("persistent 429 retries a bounded number of times then stops the entire sel
   await h.plugin.updateItems([item, second]);
   const first = h.calls.http[0].time;
   assert.deepEqual(h.calls.http.map(call => call.time - first), [0, 4000, 12000, 28000, 52000]);
-  assert.ok(h.calls.http.every(call => call.method === "POST"));
+  assert.ok(h.calls.http.every(call => call.filter?.startsWith("doi:")));
   assert.equal(h.notes.get(noteStorePath), old);
   assert.equal(display(h, item), "45");
   assert.equal(h.calls.alerts.length, 1);
   assert.equal(h.plugin.busy, false);
   assert.equal(h.plugin.pending.size, 0);
-  h.respond = () => response(200, [resultFor(item, 46)]);
+  h.respond = () => list([resultFor(item, 46)]);
   await h.plugin.updateItems([item]);
   assert.ok(h.calls.http[5].time - h.calls.http[4].time >= 24000, "another click must respect the cooldown");
   assert.equal(display(h, item), "46");
@@ -1706,7 +882,7 @@ test("the last 429 retry can recover the original request within one minute", as
   const h = makeHarness(), item = makeItem();
   h.respond = (call, index) => {
     h.clock += 1000;
-    return index < 4 ? response(429, {}) : response(200, [resultFor(item, 87)]);
+    return index < 4 ? response(429, {}) : list([resultFor(item, 87)]);
   };
   await h.plugin.start();
   const start = h.clock;
@@ -1724,7 +900,7 @@ test("Retry-After controls retries, and a long server wait stops without sending
   const item = makeItem();
   const h = makeHarness();
   h.respond = (call, index) => index === 0
-    ? response(429, {}, "12") : response(200, [resultFor(item, 9)]);
+    ? response(429, {}, "12") : list([resultFor(item, 9)]);
   await h.plugin.start();
   await h.plugin.updateItems([item]);
   assert.equal(h.calls.http.length, 2);
@@ -1744,7 +920,7 @@ test("Retry-After controls retries, and a long server wait stops without sending
   assert.equal(long.calls.http.length, 1, "another click cannot bypass Retry-After");
   assert.equal(long.clock, start, "do not wait for an unattainable deadline");
   long.clock += 120000;
-  long.respond = () => response(200, [resultFor(item, 10)]);
+  long.respond = () => list([resultFor(item, 10)]);
   await long.plugin.updateItems([item]);
   assert.equal(display(long, item), "10");
   await long.plugin.stop();
@@ -1792,7 +968,7 @@ test("a late response after mixed transient failures cannot overwrite a saved co
     if (index === 0) return response(503, {}, "20");
     if (index === 1) return response(429, {}, "35");
     h.clock += 5001;
-    return response(200, [resultFor(item, 15)]);
+    return list([resultFor(item, 15)]);
   };
   await h.plugin.updateItems([item]);
   assert.deepEqual(h.calls.http.map(call => call.options.timeout), [30000, 30000, 5000]);
@@ -1808,7 +984,7 @@ test("a new import waits for a manual lookup's cooldown and receives a fresh ret
   h.respond = () => response(429, {});
   await h.plugin.updateItems([makeItem("OLD")]);
   const last = h.clock;
-  h.respond = () => response(200, [resultFor(item, 17)]);
+  h.respond = () => list([resultFor(item, 17)]);
   await h.notify("add", [item.id]);
   await h.fireAutoTimer();
   assert.equal(h.calls.http.at(-1).time - last, 24000);
@@ -1824,14 +1000,14 @@ test("batch and title retries share one budget including time spent on successfu
     if (index === 0) return response(429, {}, "40");
     if (index === 1) {
       h.clock += 8000;
-      return response(200, [resultFor(first, 36)]);
+      return list([resultFor(first, 36)]);
     }
     return response(429, {}, "14");
   };
   await h.plugin.start();
   const start = h.clock;
   await h.plugin.updateItems([first, second]);
-  assert.deepEqual(h.calls.http.map(call => call.method), ["POST", "POST", "GET"]);
+  assert.deepEqual(h.calls.http.map(call => call.method), ["GET", "GET", "GET"]);
   assert.ok(h.clock - start <= 60000);
   assert.equal(display(h, first), "36");
   assert.equal(display(h, second), "");
@@ -1839,20 +1015,22 @@ test("batch and title retries share one budget including time spent on successfu
   await h.plugin.stop();
 });
 
-test("ordinary title lookups can take more than a minute without consuming the retry budget", async () => {
-  const h = makeHarness();
-  const items = Array.from({ length: 5 }, (_, i) =>
-    makeItem("SLOW" + i, { fields: { DOI: "", title: "Paper number " + i } }));
-  h.respond = (call, index) => {
-    if (index === 4) return response(429, {});
-    h.clock += 16000;
-    return response(200, { data: [resultFor(items[Math.min(index, 4)], 18)] });
-  };
+test("a rejected filter is isolated without losing a valid DOI in the same batch", async () => {
+  const bad = makeItem("REJECTED", { fields: { title: "Rejected title", DOI: "10.1000/rejected" } });
+  const good = makeItem();
+  const h = makeHarness({ initialNote: seed(bad, 19) });
+  h.respond = call => doiValues(call).includes(bad.fields.DOI)
+    ? response(400, { error: "Invalid filter value" }) : list([resultFor(good, 6)]);
   await h.plugin.start();
-  await h.plugin.updateItems(items);
-  assert.equal(h.calls.http.length, 6);
-  assert.ok(items.every(item => display(h, item) === "18"));
-  assert.equal(h.calls.alerts.length, 0);
+  await h.plugin.updateItems([bad, good]);
+  assert.deepEqual(h.calls.http.map(doiValues), [
+    [bad.fields.DOI, good.fields.DOI], [bad.fields.DOI], [good.fields.DOI]
+  ]);
+  assert.deepEqual([display(h, bad), display(h, good)], ["19", "6"]);
+  assert.equal(h.calls.write.length, 1);
+  assert.deepEqual(Object.keys(h.calls.write[0].changes), ["1:ITEM1"]);
+  assert.equal(h.calls.alerts.length, 1);
+  assert.match(h.calls.alerts[0].message, /Rejected title:\n[^\n]+400/);
   await h.plugin.stop();
 });
 
@@ -1873,9 +1051,9 @@ test("unrelated batch rejection, authorization failure and malformed responses s
 
 test("an invalid citation note blocks requests and is never overwritten", async () => {
   for (const initialNote of [
-    { version: 99, source: "semantic-scholar", items: {} },
+    { version: 99, source: "openalex", items: {} },
     { version: 1, source: "google-scholar", items: {} },
-    { version: 1, source: "semantic-scholar", items: [] }
+    { version: 1, source: "openalex", items: [] }
   ]) {
     const h = makeHarness({ initialNote });
     await h.plugin.start();
@@ -1892,7 +1070,7 @@ test("an invalid citation note blocks requests and is never overwritten", async 
 test("a note write failure preserves both memory and saved note data and stops subsequent title work", async () => {
   const item = makeItem();
   const h = makeHarness({ initialNote: seed(item, 67), writeError: new Error("Disk full") });
-  h.respond = () => response(200, [resultFor(item, 99)]);
+  h.respond = () => list([resultFor(item, 99)]);
   await h.plugin.start();
   const before = h.notes.get(noteStorePath);
   await h.plugin.updateItems([item, makeItem("TITLE", { fields: { DOI: "" } })]);
@@ -1916,7 +1094,7 @@ test("repeated clicks cannot overlap, and stopping an in-flight request prevents
   await h.plugin.updateItems([item]);
   assert.equal(h.calls.http.length, 1);
   const stopping = h.plugin.stop();
-  gate.resolve(response(200, [resultFor(item, 100)]));
+  gate.resolve(list([resultFor(item, 100)]));
   await Promise.all([update, stopping]);
   assert.equal(h.calls.cancelled, 1);
   assert.equal(h.calls.write.length, 0);
@@ -1933,7 +1111,7 @@ test("shutdown waits for a note write already started and starts no further requ
   const next = makeItem("NEXT", { fields: { DOI: "" } });
   const gate = deferred();
   h.beforeWrite = () => gate.promise;
-  h.respond = () => response(200, [resultFor(first, 14)]);
+  h.respond = () => list([resultFor(first, 14)]);
   await h.plugin.start();
   const update = h.plugin.updateItems([first, next]);
   await tick();
@@ -2026,23 +1204,21 @@ test("native descending sort places all missing values after zero and preserves 
   await h.plugin.stop();
 });
 
-test("completed batch chunks remain saved if a subsequent chunk is persistently throttled", async () => {
+test("a throttled second DOI batch preserves only the first 100 confirmed results", async () => {
   const h = makeHarness();
-  const items = Array.from({ length: 501 }, (_, i) => makeItem("PART" + i, {
-    fields: { title: "Paper " + i, DOI: "10.1000/part" + i }
-  }));
-  const byDOI = new Map(items.map((item, i) => ["DOI:" + item.fields.DOI, resultFor(item, i + 1, paperID(i + 1))]));
-  h.respond = call => call.body.ids.length === 500
-    ? response(200, call.body.ids.map(id => byDOI.get(id))) : response(429, {});
+  const items = Array.from({ length: 101 }, (_, i) =>
+    makeItem("CHUNK" + i, { fields: { title: "Paper " + i, DOI: "10.1000/chunk" + i } }));
+  const byDOI = new Map(items.map((item, i) => [item.fields.DOI, resultFor(item, i, workID(i))]));
+  h.respond = (call, index) => index ? response(429, {}) : list(doiValues(call).map(key => byDOI.get(key)));
   await h.plugin.start();
   await h.plugin.updateItems(items);
+  assert.equal(doiValues(h.calls.http[0]).length, 100);
+  assert.deepEqual(doiValues(h.calls.http[1]), [items[100].fields.DOI]);
   assert.equal(h.calls.http.length, 6);
-  const saved = JSON.parse(h.notes.get(noteStorePath)).items;
-  assert.equal(Object.keys(saved).length, 500);
-  assert.equal(saved["1:PART499"].count, 500);
-  assert.equal(saved["1:PART500"], undefined);
   assert.equal(h.calls.alerts.length, 1);
-  assert.equal(h.plugin.pending.size, 0);
+  assert.equal(h.calls.write.length, 1);
+  assert.equal(Object.keys(h.calls.write[0].changes).length, 100);
+  for (const [index, item] of items.entries()) assert.equal(display(h, item), index < 100 ? String(index) : "");
   await h.plugin.stop();
 });
 
@@ -2079,12 +1255,31 @@ test("editing an item's identity while its request is in flight cannot save a st
   const update = h.plugin.updateItems([item]);
   await tick();
   item.fields.DOI = "10.1000/new-identity";
-  gate.resolve(response(200, [oldResult]));
+  gate.resolve(list([oldResult]));
   await update;
   assert.equal(h.calls.http.length, 1);
   assert.equal(h.calls.write.length, 0);
   assert.equal(display(h, item), "");
   assert.equal(h.calls.alerts.length, 1);
+  await h.plugin.stop();
+});
+
+test("a first-author correction during title lookup invalidates the pending match", async () => {
+  const creators = [{ creatorTypeID: 1, firstName: "Ashish", lastName: "Vaswani" }];
+  const item = makeItem("EDIT", { creators, fields: { DOI: "" } });
+  const result = resultFor(item, 11);
+  const h = makeHarness(), gate = deferred();
+  h.respond = () => gate.promise;
+  await h.plugin.start();
+  const update = h.plugin.updateItems([item]);
+  await tick();
+  creators[0].firstName = "Anita";
+  gate.resolve(list([result]));
+  await update;
+  assert.equal(h.calls.write.length, 0);
+  assert.equal(display(h, item), "");
+  assert.equal(h.calls.alerts.length, 1);
+  assert.match(h.calls.alerts[0].message, /changed during/i);
   await h.plugin.stop();
 });
 
@@ -2095,7 +1290,7 @@ test("citation submenu keeps batch updating available and linking limited to one
   assert.equal(h.menu.menus[0].menuType, "submenu");
   const label = {};
   h.menu.menus[0].onShowing({}, { items: [item], menuElem: { setAttribute(k, v) { label[k] = v; } }, setEnabled() {} });
-  assert.equal(label.label, "Semantic Scholar Citations");
+  assert.equal(label.label, "Zotero Citation Counts");
   assert.deepEqual(submenuState(h, 0, [item, second]), { label: "Update citation count", enabled: true });
   assert.deepEqual(submenuState(h, 1, [item]), { label: "Link with record", enabled: true });
   for (const items of [[], [note], [item, second], [item, note], [item, item]]) {
@@ -2156,18 +1351,18 @@ for (const [platform, label] of [["macOS", "⇧⌘U"], ["Windows", "Ctrl+Shift+U
     assert.equal(listeners.size, 1);
     win.selected = [first];
     assert.equal(submenuState(h, 0, win.selected).acceltext, label);
-    h.respond = () => response(200, [resultFor(first, 11)]);
+    h.respond = () => list([resultFor(first, 11)]);
     assert.equal(press(), true);
     assert.equal(press(), false, "ignore the shortcut during an update");
     await tick();
     assert.equal(display(h, first), "11");
     win.document.activeElement.id = win.ZoteroPane.itemsView.id = "item-tree-main-recentlyRead";
     win.selected = [first, makeItem("NOTE", { regular: false }), second];
-    h.respond = () => response(200, [resultFor(first, 12), resultFor(second, 23, paperID(2))]);
+    h.respond = () => list([resultFor(first, 12), resultFor(second, 23, workID(2))]);
     assert.equal(press({ key: "u" }), true);
     await tick();
-    assert.deepEqual(h.calls.http.map(call => call.body.ids), [
-      ["DOI:10.1000/attention"], ["DOI:10.1000/attention", "DOI:10.1000/second"]
+    assert.deepEqual(h.calls.http.map(doiValues), [
+      ["10.1000/attention"], ["10.1000/attention", "10.1000/second"]
     ]);
     assert.deepEqual([display(h, first), display(h, second)], ["12", "23"]);
     h.plugin.detachWindow(win);
@@ -2213,7 +1408,7 @@ test("Windows receives Ctrl+Shift+U before a child can stop propagation", async 
   const { h, win, press, listeners } = shortcutHarness("Windows");
   const item = makeItem();
   win.selected = [item];
-  h.respond = () => response(200, [resultFor(item, 16)]);
+  h.respond = () => list([resultFor(item, 16)]);
   await h.plugin.start();
   assert.equal(press({ code: "KeyU" }, true), true);
   await tick();
@@ -2229,7 +1424,7 @@ test("Windows recognizes the U key and focused rows even with a retargeted event
   const view = win.ZoteroPane.itemsView, table = win.document.activeElement;
   view.domEl = { contains: node => node === table || node === row };
   win.selected = [item];
-  h.respond = () => response(200, [resultFor(item, 27)]);
+  h.respond = () => list([resultFor(item, 27)]);
   await h.plugin.start();
   assert.equal(press({ key: "Unidentified", code: "KeyU" }), true);
   await tick();
@@ -2282,10 +1477,10 @@ test("canceling either record-link dialog leaves saved data unchanged", async ()
     h.onPrompt = ({ input }) => {
       assert.ok(h.plugin.activeTask instanceof Promise, "shutdown must see an active task before a modal dialog opens");
       assert.equal(h.plugin.busy, true);
-      input.value = paperID(2);
+      input.value = workID(2);
       return stage !== "input";
     };
-    h.respond = () => response(200, resultFor(item, 21, paperID(2)));
+    h.respond = () => response(200, resultFor(item, 21, workID(2)));
     h.onConfirm = () => false;
     await h.plugin.linkItems([item]);
     assert.equal(h.calls.http.length, stage === "input" ? 0 : 1);
@@ -2300,22 +1495,22 @@ test("canceling either record-link dialog leaves saved data unchanged", async ()
   }
 });
 
-test("record links accept only Semantic Scholar paper URLs or complete paper IDs", async () => {
-  const id = paperID(0xabcdef);
+test("record links accept only OpenAlex work URLs or complete work IDs", async () => {
+  const id = workID(875);
   const accepted = [
-    id, "  " + id.toUpperCase() + "  ",
-    "https://www.semanticscholar.org/paper/" + id,
-    "https://www.semanticscholar.org/paper/A-Different-Title-Author/" + id + "?sort=citation-count#citing-papers",
-    "http://semanticscholar.org/paper/" + id
+    id, "  " + id.toLowerCase() + "  ",
+    "https://openalex.org/" + id,
+    "https://openalex.org/works/" + id + "?view=summary#details",
+    "https://api.openalex.org/works/" + id
   ];
   const rejected = [
-    "", "Attention Is All You Need", id.slice(1), id + "a", "DOI:10.1000/attention",
-    "https://example.com/paper/" + id,
-    "https://www.semanticscholar.org.evil.example/paper/" + id,
-    "https://www.semanticscholar.org@evil.example/paper/" + id,
-    "https://www.semanticscholar.org/author/" + id,
-    "https://www.semanticscholar.org/paper/" + id + "/unexpected",
-    "https://www.semanticscholar.org/paper/" + id + "\nExtra text"
+    "", "Attention Is All You Need", id.slice(1), id + "a", "10.1000/attention",
+    "https://example.com/works/" + id,
+    "https://openalex.org.evil.example/" + id,
+    "https://openalex.org@evil.example/" + id,
+    "https://openalex.org/authors/" + id,
+    "https://openalex.org/" + id + "/unexpected",
+    "https://openalex.org/" + id + "\nExtra text"
   ];
   for (const text of [...accepted, ...rejected]) {
     const h = makeHarness(), item = makeItem();
@@ -2324,8 +1519,7 @@ test("record links accept only Semantic Scholar paper URLs or complete paper IDs
     h.onConfirm = () => false;
     h.respond = call => {
       assert.equal(call.method, "GET");
-      assert.equal(call.parsed.pathname, "/graph/v1/paper/" + id);
-      assert.equal(call.parsed.searchParams.get("fields"), "title,year,authors,citationCount");
+      assert.equal(call.parsed.pathname, "/works/" + id);
       return response(200, resultFor(item, 0, id));
     };
     await h.plugin.linkItems([item]);
@@ -2342,15 +1536,15 @@ test("confirmed linking fetches a chosen version once while subsequent updates s
   const item = makeItem("DRUGAGNT", { fields: { title: "DrugAgent: Reliable multi-agent aggregation under conflicting biomedical evidence", DOI: "", date: "2026" } });
   const initial = seed(item, 17);
   initial.items["1:DRUGAGNT"].status = "no-match";
-  const id = paperID(0xabcdef);
+  const id = workID(0xabcdef);
   const remote = { ...resultFor(item, 0, id), title: "DrugAgent: Reliable Multi-Agent Integration of Conflicting Biomedical Evidence for Drug-Target Interaction Assessment",
-    year: 1999, authors: [{ name: "Different Author" }] };
+    publication_year: 1999, authorships: [{ author_position: "first", raw_author_name: "Different Author", author: { display_name: "Different Author" } }] };
   const h = makeHarness({ initialNote: initial, prefs: new Map([[apiKeyPref, "fake-secret"]]) });
   await h.plugin.start();
   assert.equal(display(h, item), "-");
   h.onPrompt = ({ input }) => {
     assert.equal(input.value, "", "legacy IDs must not prefill a one-time lookup");
-    input.value = "https://www.semanticscholar.org/paper/DrugAgent/" + id;
+    input.value = "https://openalex.org/" + id;
     return true;
   };
   h.onConfirm = ({ message }) => {
@@ -2359,14 +1553,13 @@ test("confirmed linking fetches a chosen version once while subsequent updates s
   };
   h.respond = call => {
     assert.equal(call.method, "GET");
-    assert.equal(call.parsed.pathname, "/graph/v1/paper/" + id);
-    assert.equal(call.options.headers["x-api-key"], "fake-secret");
+    assert.equal(call.parsed.pathname, "/works/" + id);
+    assert.equal(call.options.headers.Authorization, "Bearer fake-secret");
     return response(200, remote);
   };
   await h.plugin.linkItems([item]);
   assert.equal(display(h, item), "0");
   const record = h.plugin.cached(item);
-  assert.equal(record.paperId, undefined);
   assert.equal(record.status, undefined);
   assert.equal(record.title, match.normalizeTitle(item.fields.title));
   assert.deepEqual(record.identifiers, []);
@@ -2380,38 +1573,24 @@ test("confirmed linking fetches a chosen version once while subsequent updates s
   assert.equal(display(restarted, item), "0");
   restarted.respond = call => {
     assert.equal(call.method, "GET");
-    assert.equal(call.parsed.pathname, "/graph/v1/paper/search/match");
-    assert.equal(call.parsed.searchParams.get("query"), item.fields.title);
-    assert.equal(call.body, undefined);
-    return response(200, { data: [{ ...remote, citationCount: 3 }] });
+    assert.equal(call.parsed.pathname, "/works");
+    assert.match(call.filter, /^display_name:/);
+    assert.ok(!call.url.includes(id));
+    return list([resultFor(item, 8, workID(42))]);
   };
   await restarted.plugin.updateItems([item]);
-  assert.equal(display(restarted, item), "-", "the old manually chosen different title is not a persistent match");
   assert.equal(restarted.calls.http.length, 1);
-  assert.equal(restarted.calls.prompts.length, 0);
-  assert.equal(restarted.plugin.cached(item).paperId, undefined);
-  assert.equal(restarted.calls.alerts.length, 1);
-  restarted.respond = call => {
-    assert.equal(call.method, "GET");
-    assert.equal(call.parsed.pathname, "/graph/v1/paper/search/match");
-    assert.equal(call.parsed.searchParams.get("query"), item.fields.title);
-    return response(200, { data: [remote, resultFor(item, 8, paperID(42))] });
-  };
-  await restarted.plugin.updateItems([item]);
-  assert.equal(display(restarted, item), "8", "a later exact local-title match replaces the one-time choice");
-  assert.equal(restarted.plugin.cached(item).paperId, undefined);
-  assert.equal(restarted.plugin.cached(item).status, undefined);
-  assert.equal(restarted.calls.http.length, 2);
-  assert.equal(restarted.calls.alerts.length, 1);
+  assert.equal(display(restarted, item), "8");
+  assert.ok(!restarted.notes.get(noteStorePath).includes(workID(42)));
   await restarted.plugin.stop();
 });
 
 test("unknown or invalid linked records cannot overwrite a previous citation count", async () => {
-  const item = makeItem(), id = paperID(2), valid = resultFor(item, 20, id);
+  const item = makeItem(), id = workID(2), valid = resultFor(item, 20, id);
   const responses = [response(404, { error: "Paper not found" }), response(400, { error: "Bad Request" }),
-    response(200, { ...valid, paperId: paperID(3) }),
-    response(200, { ...valid, citationCount: undefined }),
-    response(200, { ...valid, citationCount: -1 }),
+    response(200, { ...valid, id: "https://openalex.org/" + workID(3) }),
+    response(200, { ...valid, cited_by_count: undefined }),
+    response(200, { ...valid, cited_by_count: -1 }),
     response(200, { ...valid, title: "" }),
     response(200, { ...valid, title: "   " }),
     response(200, [valid])];
@@ -2439,7 +1618,7 @@ test("unknown or invalid linked records cannot overwrite a previous citation cou
 test("record linking rechecks item identity and deletion before committing", async () => {
   for (const stage of ["request", "confirmation"]) {
     for (const change of ["title", "DOI", "deleted"]) {
-      const item = makeItem(), id = paperID(2), remote = resultFor(item, 20, id);
+      const item = makeItem(), id = workID(2), remote = resultFor(item, 20, id);
       const h = makeHarness({ initialNote: seed(item, 17) });
       await h.plugin.start();
       const before = h.notes.get(noteStorePath);
@@ -2460,7 +1639,7 @@ test("record linking rechecks item identity and deletion before committing", asy
 });
 
 test("record linking and batch updating share a busy guard and stop prevents late linking", async () => {
-  const item = makeItem(), id = paperID(2), gate = deferred();
+  const item = makeItem(), id = workID(2), gate = deferred();
   const h = makeHarness({ initialNote: seed(item, 17) });
   await h.plugin.start();
   h.onPrompt = ({ input }) => { input.value = id; return true; };
@@ -2490,13 +1669,13 @@ test("record linking and batch updating share a busy guard and stop prevents lat
   await tick();
   await h2.plugin.linkItems([item]);
   assert.equal(h2.calls.prompts.length, 0);
-  gate2.resolve(response(200, [resultFor(item, 5)]));
+  gate2.resolve(list([resultFor(item, 5)]));
   await updating;
   await h2.plugin.stop();
 });
 
 test("record-link write failures preserve the old record and release the busy state", async () => {
-  const item = makeItem(), id = paperID(2);
+  const item = makeItem(), id = workID(2);
   const h = makeHarness({ initialNote: seed(item, 17), writeError: new Error("Could not save note") });
   await h.plugin.start();
   const before = h.notes.get(noteStorePath);
@@ -2606,7 +1785,7 @@ test("Citations Updated retains the previous time while pending or failed and ad
     const update = h.plugin.updateItems([item]);
     await tick();
     assert.equal(updatedDisplay(h, item), new Date("2026-11-14T01:00:00.000Z").toLocaleString());
-    gate.resolve(response(200, [resultFor(item, 17)]));
+    gate.resolve(list([resultFor(item, 17)]));
     await update;
     assert.equal(updatedDisplay(h, item), new Date("2026-11-14T02:00:00.000Z").toLocaleString(), "unchanged citation counts still count as a successful refresh");
     const savedTime = h.plugin.cached(item).updatedAt;
@@ -2632,9 +1811,9 @@ test("Citations Updated advances on confirmed no-match and manual linking but no
     await h.plugin.start();
     await h.plugin.updateItems([item]);
     assert.equal(display(h, item), "-");
-    assert.equal(updatedDisplay(h, item), new Date("2026-11-14T01:15:01.100Z").toLocaleString());
+    assert.equal(updatedDisplay(h, item), new Date(h.clock).toLocaleString());
     h.clock = Date.parse("2026-11-14T02:30:00.000Z");
-    const id = paperID(2);
+    const id = workID(2);
     h.onPrompt = ({ input }) => { input.value = id; return true; };
     h.onConfirm = () => true;
     h.respond = () => response(200, { ...resultFor(item, 0, id), title: "A manually chosen different title" });
@@ -2654,7 +1833,7 @@ test("Citations Updated advances on confirmed no-match and manual linking but no
 test("a newly imported paper is updated after the quiet period through the existing note and columns", async () => {
   const h = controlAutoTimers(makeHarness());
   const item = h.addItem(makeItem());
-  h.respond = () => response(200, [resultFor(item, 0)]);
+  h.respond = () => list([resultFor(item, 0)]);
   await h.plugin.start();
   assert.equal(h.calls.registerObservers.length, 1);
   assert.deepEqual(h.calls.registerObservers[0].types, ["item"]);
@@ -2665,7 +1844,7 @@ test("a newly imported paper is updated after the quiet period through the exist
   assert.equal(h.calls.http.length, 1);
   assert.deepEqual(h.calls.getItems, [[item.id]]);
   assert.deepEqual(h.calls.loadDataTypes, [{ ids: [item.id], types: ["itemData", "creators"] }]);
-  assert.equal(h.calls.http[0].method, "POST");
+  assert.equal(h.calls.http[0].method, "GET");
   assert.equal(h.calls.write.length, 1);
   assert.equal(display(h, item), "0");
   assert.ok(updatedDisplay(h, item));
@@ -2680,8 +1859,8 @@ test("import notifications debounce, deduplicate and batch new papers", async ()
   const items = Array.from({ length: 3 }, (_, i) => h.addItem(makeItem("AUTO" + i, {
     fields: { title: "New imported paper " + i, DOI: "10.1000/auto" + i }
   })));
-  const papers = new Map(items.map((item, i) => ["DOI:" + item.fields.DOI, resultFor(item, i, paperID(i + 1))]));
-  h.respond = call => response(200, call.body.ids.map(id => papers.get(id)));
+  const papers = new Map(items.map((item, i) => [item.fields.DOI, resultFor(item, i, workID(i + 1))]));
+  h.respond = call => list(doiValues(call).map(id => papers.get(id)));
   await h.plugin.start();
   await h.notify("add", [items[0].id, items[1].id, items[0].id]);
   const firstTimer = h.plugin.autoTimer;
@@ -2692,7 +1871,7 @@ test("import notifications debounce, deduplicate and batch new papers", async ()
   assert.notEqual(h.plugin.autoTimer, secondTimer, "metadata changes also reset the quiet period");
   await h.fireAutoTimer();
   assert.equal(h.calls.http.length, 1);
-  assert.deepEqual(new Set(h.calls.http[0].body.ids), new Set(papers.keys()));
+  assert.deepEqual(new Set(doiValues(h.calls.http[0])), new Set(papers.keys()));
   assert.deepEqual(items.map(item => display(h, item)), ["0", "1", "2"]);
   assert.equal(h.plugin.autoImports.size, 0);
   await h.plugin.stop();
@@ -2738,7 +1917,7 @@ test("an untitled new item stays dormant until imported metadata becomes ready",
   assert.equal(h.plugin.autoImports.size, 1);
   item.fields.title = "Attention Is All You Need";
   item.fields.DOI = "10.1000/attention";
-  h.respond = () => response(200, [resultFor(item, 12)]);
+  h.respond = () => list([resultFor(item, 12)]);
   await h.notify("modify", [item.id]);
   await h.fireAutoTimer();
   assert.equal(display(h, item), "12");
@@ -2751,9 +1930,9 @@ test("imports queued during manual updates or links wait and resume after the ma
     const h = controlAutoTimers(makeHarness()), gate = deferred();
     const manual = h.addItem(makeItem("MANUAL"));
     const imported = h.addItem(makeItem("IMPORTED", { fields: { DOI: "10.1000/imported" } }));
-    h.onPrompt = ({ input }) => { input.value = paperID(1); return true; };
+    h.onPrompt = ({ input }) => { input.value = workID(1); return true; };
     h.onConfirm = () => true;
-    h.respond = (call, index) => index === 0 ? gate.promise : response(200, [resultFor(imported, 8)]);
+    h.respond = (call, index) => index === 0 ? gate.promise : list([resultFor(imported, 8)]);
     await h.plugin.start();
     const manualTask = h.plugin[action]([manual]);
     await tick();
@@ -2761,7 +1940,7 @@ test("imports queued during manual updates or links wait and resume after the ma
     assert.equal(h.calls.http.length, 1);
     assert.equal(h.timers.size, 0, "busy tasks must not cause queue polling");
     assert.equal(h.plugin.autoImports.size, 1);
-    gate.resolve(response(200, action === "updateItems" ? [resultFor(manual, 4)] : resultFor(manual, 4)));
+    gate.resolve(action === "updateItems" ? list([resultFor(manual, 4)]) : response(200, resultFor(manual, 4)));
     await manualTask;
     await h.fireAutoTimer();
     assert.equal(h.calls.http.length, 2);
@@ -2775,7 +1954,7 @@ test("a manual count or no-match saved before the import timer prevents a duplic
   for (const noMatch of [false, true]) {
     const h = controlAutoTimers(makeHarness());
     const item = h.addItem(makeItem("ALREADYUPDATED", { fields: { DOI: noMatch ? "" : "10.1000/manual" } }));
-    h.respond = call => noMatch ? noTitleCandidate(call) : response(200, [resultFor(item, 3)]);
+    h.respond = call => noMatch ? noTitleCandidate(call) : list([resultFor(item, 3)]);
     await h.plugin.start();
     await h.notify("add", [item.id]);
     await h.plugin.updateItems([item]);
@@ -2816,7 +1995,7 @@ test("another paper imported during an automatic request runs afterward with sha
   const h = controlAutoTimers(makeHarness({ prefs })), gate = deferred();
   const first = h.addItem(makeItem("FIRSTAUTO"));
   const second = h.addItem(makeItem("SECONDAUTO", { fields: { DOI: "10.1000/second" } }));
-  h.respond = (call, index) => index === 0 ? gate.promise : response(200, [resultFor(second, 8)]);
+  h.respond = (call, index) => index === 0 ? gate.promise : list([resultFor(second, 8)]);
   await h.plugin.start();
   await h.notify("add", [first.id]);
   const firstTask = h.fireAutoTimer();
@@ -2824,14 +2003,14 @@ test("another paper imported during an automatic request runs afterward with sha
   await h.notify("add", [second.id]);
   assert.equal(h.calls.http.length, 1);
   assert.equal(h.timers.size, 0);
-  gate.resolve(response(200, [resultFor(first, 4)]));
+  gate.resolve(list([resultFor(first, 4)]));
   await firstTask;
   await h.fireAutoTimer();
   assert.equal(h.calls.http.length, 2);
-  assert.equal(h.calls.http[0].options.headers["x-api-key"], "auto-test-api-key");
-  assert.equal(h.calls.http[1].options.headers["x-api-key"], "auto-test-api-key");
+  assert.equal(h.calls.http[0].options.headers.Authorization, "Bearer auto-test-api-key");
+  assert.equal(h.calls.http[1].options.headers.Authorization, "Bearer auto-test-api-key");
   assert.ok(h.calls.http[1].time - h.calls.http[0].time >= 1100);
-  assert.deepEqual(h.calls.http[1].body.ids, ["DOI:10.1000/second"]);
+  assert.deepEqual(doiValues(h.calls.http[1]), ["10.1000/second"]);
   assert.deepEqual([display(h, first), display(h, second)], ["4", "8"]);
   assert.equal(h.plugin.autoImports.size, 0);
   await h.plugin.stop();
@@ -2841,7 +2020,7 @@ test("an unloaded native item is resolved asynchronously without failing the add
   const h = controlAutoTimers(makeHarness());
   const item = h.addItem(makeItem("UNLOADED"));
   h.unloadedItems = true;
-  h.respond = () => response(200, [resultFor(item, 9)]);
+  h.respond = () => list([resultFor(item, 9)]);
   await h.plugin.start();
   await h.notify("add", [item.id]);
   assert.equal(h.calls.http.length, 0);
@@ -2859,7 +2038,7 @@ test("a manual task starting during deferred item loading does not lose the auto
   const imported = h.addItem(makeItem("LOADING", { fields: { DOI: "10.1000/loading" } }));
   const manual = h.addItem(makeItem("MANUALRACE"));
   h.beforeGetItems = () => loading.promise;
-  h.respond = (call, index) => index === 0 ? request.promise : response(200, [resultFor(imported, 8)]);
+  h.respond = (call, index) => index === 0 ? request.promise : list([resultFor(imported, 8)]);
   await h.plugin.start();
   await h.notify("add", [imported.id]);
   const firstAutoTask = h.fireAutoTimer();
@@ -2871,7 +2050,7 @@ test("a manual task starting during deferred item loading does not lose the auto
   assert.equal(h.calls.http.length, 1, "only the manual request can run while busy");
   assert.equal(h.plugin.autoImports.size, 1);
   assert.equal(h.timers.size, 0);
-  request.resolve(response(200, [resultFor(manual, 4)]));
+  request.resolve(list([resultFor(manual, 4)]));
   await manualTask;
   await h.fireAutoTimer();
   assert.equal(h.calls.http.length, 2);
@@ -2884,7 +2063,7 @@ test("writing the citation note does not create an automatic request loop", asyn
   const h = controlAutoTimers(makeHarness());
   const item = h.addItem(makeItem("AUTONOTE"));
   const note = h.addItem(makeItem("CITATIONNOTE", { regular: false }));
-  h.respond = () => response(200, [resultFor(item, 6)]);
+  h.respond = () => list([resultFor(item, 6)]);
   h.beforeWrite = async () => {
     await h.notify("add", [note.id]);
     await h.notify("modify", [note.id]);
@@ -2920,7 +2099,7 @@ test("metadata changed during an auto query is looked up again after the current
   const h = controlAutoTimers(makeHarness()), gate = deferred();
   const item = h.addItem(makeItem("CHANGING"));
   const oldPaper = resultFor(item, 3);
-  h.respond = (call, index) => index === 0 ? gate.promise : response(200, [resultFor(item, 15)]);
+  h.respond = (call, index) => index === 0 ? gate.promise : list([resultFor(item, 15)]);
   await h.plugin.start();
   await h.notify("add", [item.id]);
   const firstTask = h.fireAutoTimer();
@@ -2929,12 +2108,12 @@ test("metadata changed during an auto query is looked up again after the current
   item.fields.DOI = "10.1000/changed";
   await h.notify("modify", [item.id]);
   assert.equal(h.timers.size, 0);
-  gate.resolve(response(200, [oldPaper]));
+  gate.resolve(list([oldPaper]));
   await firstTask;
   assert.equal(display(h, item), "", "the old response cannot be saved under the changed identity");
   await h.fireAutoTimer();
   assert.equal(h.calls.http.length, 2);
-  assert.deepEqual(h.calls.http[1].body.ids, ["DOI:10.1000/changed"]);
+  assert.deepEqual(doiValues(h.calls.http[1]), ["10.1000/changed"]);
   assert.equal(display(h, item), "15");
   assert.equal(h.plugin.autoImports.size, 0);
   await h.plugin.stop();
@@ -2967,7 +2146,7 @@ test("trash or hard delete during an automatic batch skips that paper while savi
     if (event === "trash") removed.deleted = true;
     else h.nativeItems.delete(removed.id);
     await h.notify(event, [removed.id]);
-    gate.resolve(response(200, [resultFor(removed, 99), resultFor(survivor, 7, paperID(2))]));
+    gate.resolve(list([resultFor(removed, 99), resultFor(survivor, 7, workID(2))]));
     await autoTask;
     assert.equal(h.calls.http.length, 1, "the removed paper must not fall back to title search");
     assert.equal(h.calls.write.length, 1);
@@ -2988,22 +2167,19 @@ test("trash or hard delete during an automatic title lookup saves neither its co
       const removed = h.addItem(makeItem("REMOVEDMIDTITLE", { fields: { DOI: "" } }));
       const survivor = h.addItem(makeItem("TITLESURVIVOR", { fields: { DOI: "10.1000/survivor" } }));
       h.respond = call => {
-        if (call.method === "POST") return response(200, [resultFor(survivor, 8)]);
-        if (noMatch && call.parsed.pathname.endsWith("/search/match")) {
-          return response(404, { error: "Title match not found" });
-        }
+        if (call.filter?.startsWith("doi:")) return list([resultFor(survivor, 8)]);
         return gate.promise;
       };
       await h.plugin.start();
       await h.notify("add", [removed.id, survivor.id]);
       const autoTask = h.fireAutoTimer();
       await tick();
-      assert.equal(h.calls.http.length, noMatch ? 3 : 2);
+      assert.equal(h.calls.http.length, 2);
       assert.equal(display(h, survivor), "8");
       if (event === "trash") removed.deleted = true;
       else h.nativeItems.delete(removed.id);
       await h.notify(event, [removed.id]);
-      gate.resolve(response(200, noMatch ? { total: 0, offset: 0 } : { data: [resultFor(removed, 99)] }));
+      gate.resolve(list(noMatch ? [] : [resultFor(removed, 99)]));
       await autoTask;
       assert.equal(h.calls.write.length, 1, "only the surviving paper's earlier batch result is saved");
       assert.deepEqual(Object.keys(h.calls.write[0].changes), ["1:TITLESURVIVOR"]);
@@ -3027,7 +2203,7 @@ test("a library becoming read-only during an automatic request prevents that pap
   const autoTask = h.fireAutoTimer();
   await tick();
   h.libraries.get(2).editable = false;
-  gate.resolve(response(200, [resultFor(restricted, 99), resultFor(survivor, 6, paperID(2))]));
+  gate.resolve(list([resultFor(restricted, 99), resultFor(survivor, 6, workID(2))]));
   await autoTask;
   assert.equal(h.calls.http.length, 1);
   assert.equal(h.calls.write.length, 1);
@@ -3102,5 +2278,5 @@ test("stop waits for deferred item or metadata loading and prevents a late autom
     try { await run(); }
     catch (error) { console.error("FAIL: " + name); throw error; }
   }
-  console.log("Semantic Scholar main tests passed (" + tests.length + " scenarios).");
+  console.log("OpenAlex main tests passed (" + tests.length + " scenarios).");
 })().catch(error => { console.error(error); process.exitCode = 1; });

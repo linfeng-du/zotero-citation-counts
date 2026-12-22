@@ -13,7 +13,9 @@ RUNTIME = (
     "manifest.json",
     "bootstrap.js",
     "main.js",
+    "pinyin.js",
     "matching.js",
+    "openalex.js",
     "note-store.js",
     "preferences.xhtml",
 )
@@ -32,7 +34,7 @@ def main():
     files = {name: (SOURCE / name).read_bytes() for name in RUNTIME}
     files["README.md"] = (ROOT / "README.md").read_bytes()
     OUTPUT.mkdir(exist_ok=True)
-    target = OUTPUT / f"semantic-scholar-citations-{version}.xpi"
+    target = OUTPUT / f"zotero-citation-counts-{version}.xpi"
     with zipfile.ZipFile(target, "w", zipfile.ZIP_DEFLATED) as archive:
         for name, data in sorted(files.items()):
             # Fixed archive metadata makes unchanged inputs reproducible.

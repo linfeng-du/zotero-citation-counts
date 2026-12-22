@@ -10,8 +10,10 @@ async function startup({ id, rootURI }) {
   await Zotero.initializationPromise;
   pluginScope = { Zotero, setTimeout, clearTimeout };
   pluginScope.globalThis = pluginScope;
+  Services.scriptloader.loadSubScript(rootURI + "pinyin.js", pluginScope);
   Services.scriptloader.loadSubScript(rootURI + "matching.js", pluginScope);
   Services.scriptloader.loadSubScript(rootURI + "note-store.js", pluginScope);
+  Services.scriptloader.loadSubScript(rootURI + "openalex.js", pluginScope);
   Services.scriptloader.loadSubScript(rootURI + "main.js", pluginScope);
   runtime = new pluginScope.SSCitationColumn({
     Zotero, setTimeout, clearTimeout,

@@ -19,11 +19,16 @@ const missing = (overrides = {}) => ({
   title: "A missing paper", identifiers: [], status: "no-match",
   updatedAt: "2026-11-13T12:00:00.000Z", ...overrides
 });
-const payloadHTML = (items, version = 2) => "<pre>SSCC1:GZIP:" + zlib.gzipSync(JSON.stringify({
+const encodedPayload = (data, marker = "ZCCOA1:GZIP:") =>
+  "<pre>" + marker + zlib.gzipSync(JSON.stringify(data)).toString("base64") + "</pre>";
+const payloadHTML = (items, version = 1) => encodedPayload({
+  format: "zotero-citation-counts", version, source: "openalex", items
+});
+const legacyHTML = (items, version = 2) => "<p>Semantic Scholar Citation Data</p>" + encodedPayload({
   format: "ss-citation-column-note", version, source: "semantic-scholar", items
-})).toString("base64") + "</pre>";
+}, "SSCC1:GZIP:");
 const payloadFromHTML = html => JSON.parse(zlib.gunzipSync(Buffer.from(
-  /<pre>SSCC1:GZIP:([^<]+)<\/pre>/.exec(html)[1], "base64")).toString("utf8"));
+  /<pre>ZCCOA1:GZIP:([^<]+)<\/pre>/.exec(html)[1], "base64")).toString("utf8"));
 
 function harness(libraries = [{ libraryID: 1, libraryType: "user", editable: true }]) {
   const h = {
@@ -171,11 +176,13 @@ test("writes create one managed note and subsequent writes preserve old records"
   assert.equal(h.store.records["1:PAPER001"].count, 0);
   assert.equal(h.store.records["1:PAPER002"].status, "no-match");
   const note = [...h.notes.values()][0];
-  assert.match(note.html, /<p>Semantic Scholar Citation Data<\/p>/);
-  assert.match(note.html, /SSCC1:GZIP:/);
+  assert.match(note.html, /<p>OpenAlex Citation Data<\/p>/);
+  assert.match(note.html, /ZCCOA1:GZIP:/);
   const data = await h.store.decode(note.html);
   assert.deepEqual(Object.keys(data), ["PAPER001", "PAPER002"]);
-  assert.equal(payloadFromHTML(note.html).version, 2);
+  assert.deepEqual(payloadFromHTML(note.html), {
+    format: "zotero-citation-counts", version: 1, source: "openalex", items: { ...data }
+  });
   assert.equal(JSON.stringify(data).includes('"paperId"'), false);
   assert.ok(!note.html.includes("1:PAPER"), "local library IDs must not be persisted");
   await h.flush();
@@ -183,48 +190,58 @@ test("writes create one managed note and subsequent writes preserve old records"
   await h.store.stop();
 });
 
-test("legacy notes load without writes and keep signatures and values when saved without paper IDs", async () => {
+test("upgrades isolate OpenAlex from every Semantic Scholar note and never rewrite the old data", async () => {
   const h = harness();
-  // Construct a literal legacy payload so this test does not generate its
-  // compatibility fixture through the current matching implementation.
-  const countedTitle = "what s in my human feedback learning interpretable descriptions of preference data";
-  const missingTitle = "whats in my human feedback learning interpretable descriptions of preference data";
-  const legacy = { format: "ss-citation-column-note", version: 1, source: "semantic-scholar", items: {
-    PAPER001: legacyRecord(29, { title: countedTitle, identifiers: [] }),
-    PAPER002: missing({ title: missingTitle }),
-    PAPER003: legacyRecord(0, { status: "no-match" })
-  } };
-  const legacyHTML = "<pre>SSCC1:GZIP:" + zlib.gzipSync(JSON.stringify(legacy)).toString("base64") + "</pre>";
-  const note = h.addNote(1, legacyHTML);
-  const loaded = await h.store.start();
-  assert.equal(loaded["1:PAPER001"].title, countedTitle);
-  assert.equal(loaded["1:PAPER001"].count, 29);
-  assert.equal(loaded["1:PAPER002"].title, missingTitle);
-  assert.equal(loaded["1:PAPER002"].status, "no-match");
-  assert.equal(loaded["1:PAPER003"].count, 0);
-  assert.equal(loaded["1:PAPER003"].status, "no-match");
-  assert.equal(JSON.stringify(loaded).includes('"paperId"'), false);
-  assert.equal(loaded["1:PAPER001"].updatedAt, legacy.items.PAPER001.updatedAt);
+  const originals = [
+    legacyHTML({ PAPER001: legacyRecord(99), PAPER002: missing() }, 1),
+    legacyHTML({ PAPER001: record(98), PAPER003: record(12) }),
+    "<p>Semantic Scholar Citation Data</p><pre>SSCC1:GZIP:corrupt</pre>",
+    "<p>OpenAlex Citation Data</p><p>A user note with the same title</p>"
+  ];
+  const unrelated = originals.map(html => h.addNote(1, html));
+  assert.deepEqual(Object.keys(await h.store.start()), []);
   assert.equal(h.writes.length, 0);
-  assert.equal(note.html, legacyHTML, "reading an older note must not rewrite it");
-  await h.store.write({ "1:PAPER001": record(30, {
-    title: "What's in my human feedback? Learning interpretable descriptions of preference data", identifiers: []
-  }) });
-  const encoded = /<pre>SSCC1:GZIP:([^<]+)<\/pre>/.exec(note.html)[1];
-  const persisted = JSON.parse(zlib.gunzipSync(Buffer.from(encoded, "base64")).toString("utf8"));
-  assert.deepEqual(Object.keys(persisted).sort(), ["format", "items", "source", "version"]);
-  assert.equal(persisted.format, legacy.format);
-  assert.equal(persisted.version, 2);
-  assert.equal(persisted.source, legacy.source);
-  assert.equal(persisted.items.PAPER001.title, countedTitle, "new records must retain the old normalized signature");
-  assert.equal(persisted.items.PAPER001.count, 30);
-  assert.deepEqual(persisted.items.PAPER002, legacy.items.PAPER002);
-  assert.equal(persisted.items.PAPER003.count, 0);
-  assert.equal(persisted.items.PAPER003.status, "no-match");
-  assert.equal(persisted.items.PAPER003.updatedAt, legacy.items.PAPER003.updatedAt);
-  assert.equal(JSON.stringify(persisted).includes('"paperId"'), false);
-  assert.deepEqual({ ...await h.store.decode(note.html) }, persisted.items);
+  await h.store.write({ "1:PAPER001": record(0) });
+  assert.equal(h.notes.size, originals.length + 1);
+  assert.deepEqual(unrelated.map(n => n.html), originals);
+  assert.deepEqual(unrelated.map(n => h.persisted.get(n.id).html), originals);
+  const managed = [...h.notes.values()].at(-1);
+  assert.match(managed.html, /^<div[^>]*><p>OpenAlex Citation Data<\/p>/);
+  assert.equal(managed.html.includes("SSCC1:GZIP:"), false);
+  assert.deepEqual(Object.keys(payloadFromHTML(managed.html).items), ["PAPER001"]);
+
+  // A different device running the old plugin can continue to sync its note.
+  const incoming = legacyHTML({ PAPER001: record(200, { updatedAt: "2030-01-01T00:00:00Z" }) });
+  await h.syncNote(unrelated[1], incoming);
+  await h.flush();
+  assert.equal(h.store.records["1:PAPER001"].count, 0);
+  assert.equal(h.writes.length, 1);
+  await h.store.write({ "1:PAPER002": missing() });
+  assert.equal(unrelated[1].html, incoming);
+  assert.equal(h.notes.size, originals.length + 1);
+  assert.equal(h.writes.length, 2);
+  assert.deepEqual(Object.keys(payloadFromHTML(managed.html).items), ["PAPER001", "PAPER002"]);
   await h.store.stop();
+});
+
+test("mixed payloads, duplicate markers and forged sources cannot be overwritten", async () => {
+  const items = { PAPER001: record(13) };
+  const current = payloadHTML(items);
+  const old = legacyHTML(items);
+  for (const html of [
+    old + current, current + old, current + current,
+    encodedPayload({ format: "zotero-citation-counts", version: 1, source: "semantic-scholar", items }),
+    encodedPayload({ format: "ss-citation-column-note", version: 1, source: "openalex", items }),
+    encodedPayload({ format: "zotero-citation-counts", version: 1, source: "openalex", items, secret: true })
+  ]) {
+    const h = harness();
+    const note = h.addNote(1, html);
+    await assert.rejects(h.store.start(), /Invalid|Unsupported/);
+    await assert.rejects(h.store.write({ "1:PAPER001": record(0) }), /Invalid|Unsupported/);
+    assert.equal(note.html, html);
+    assert.equal(h.writes.length, 0);
+    await h.store.stop();
+  }
 });
 
 test("a second device restores columns solely from a synced note with a different local library ID", async () => {
@@ -245,7 +262,7 @@ test("a second device restores columns solely from a synced note with a differen
 
 test("zero and no-match replacements sync without IDs while preserving the actual update times", async () => {
   const h = harness();
-  const note = h.addNote(1, payloadHTML({ PAPER001: legacyRecord(42) }, 1));
+  const note = h.addNote(1, payloadHTML({ PAPER001: record(42) }));
   await h.store.start();
   const zeroTime = "2026-11-13T13:00:00.000Z";
   const missingTime = "2026-11-13T14:00:00.000Z";
@@ -362,7 +379,7 @@ test("unrelated notes and child notes are ignored and feed libraries are not sca
   ]);
   h.addNote(1, "<p>Ordinary notes stay unchanged.</p>");
   h.addNote(1, await h.store.encode({ PAPER001: record() }), { parentID: 10 });
-  h.addNote(2, "<pre>SSCC1:GZIP:broken</pre>");
+  h.addNote(2, "<pre>ZCCOA1:GZIP:broken</pre>");
   assert.deepEqual(Object.keys(await h.store.start()), []);
   await h.store.write({ "1:PAPER001": record() });
   assert.equal(h.notes.size, 4);
@@ -372,7 +389,7 @@ test("unrelated notes and child notes are ignored and feed libraries are not sca
 
 test("corrupt or unsupported managed notes block writes and remain unchanged", async () => {
   const h = harness();
-  const note = h.addNote(1, "<p>Semantic Scholar Citation Data</p><pre>SSCC1:GZIP:broken</pre>");
+  const note = h.addNote(1, "<p>OpenAlex Citation Data</p><pre>ZCCOA1:GZIP:broken</pre>");
   const original = note.html;
   await assert.rejects(h.store.start(), /Could not read/);
   await assert.rejects(h.store.write({ "1:PAPER001": record() }), /Could not read/);
@@ -381,7 +398,7 @@ test("corrupt or unsupported managed notes block writes and remain unchanged", a
   await h.syncNote(note, await h.store.encode({ PAPER001: record(21) }));
   await h.flush();
   assert.equal(h.store.records["1:PAPER001"].count, 21);
-  await h.syncNote(note, "<pre>SSCC1:GZIP:broken</pre>");
+  await h.syncNote(note, "<pre>ZCCOA1:GZIP:broken</pre>");
   await h.flush();
   assert.equal(h.errors.length, 1);
   assert.equal(h.store.records["1:PAPER001"].count, 21, "failed reload must not publish a partial snapshot");
@@ -389,33 +406,27 @@ test("corrupt or unsupported managed notes block writes and remain unchanged", a
 });
 
 test("unsupported payload versions block writes without replacing the existing note", async () => {
-  for (const version of [0, 3, "2", null]) {
+  for (const version of [0, 2, 3, "1", null]) {
     const h = harness();
     const html = payloadHTML({ PAPER001: record() }, version);
     const note = h.addNote(1, html);
-    await assert.rejects(h.store.start(), /Unsupported citation data note format/);
-    await assert.rejects(h.store.write({ "1:PAPER001": record(20) }), /Unsupported citation data note format/);
+    await assert.rejects(h.store.start(), /Unsupported OpenAlex citation data note format/);
+    await assert.rejects(h.store.write({ "1:PAPER001": record(20) }), /Unsupported OpenAlex citation data note format/);
     assert.equal(note.html, html);
     assert.equal(h.writes.length, 0);
     await h.store.stop();
   }
 });
 
-test("legacy IDs are validated on read and version-two notes and writes cannot contain IDs", async () => {
+test("managed records never persist remote work IDs, even on missing results", async () => {
   const h = harness();
-  for (const legacy of [legacyRecord(1, { paperId: "bad" }), record(1),
-    missing({ paperId: legacyRecord().paperId }), legacyRecord(undefined, { count: null })]) {
-    await assert.rejects(h.store.decode(payloadHTML({ PAPER001: legacy }, 1)), /Invalid/);
+  for (const ids of [{ paperId: legacyRecord().paperId }, { workId: "W123" }, { openalexID: "W456" }]) {
+    for (const value of [record(1, ids), missing(ids)]) {
+      await assert.rejects(h.store.decode(payloadHTML({ PAPER001: value })), /Invalid/);
+      await assert.rejects(h.store.encode({ PAPER001: value }), /Invalid/);
+      await assert.rejects(h.store.write({ "1:PAPER001": value }), /Invalid/);
+    }
   }
-  for (const current of [record(1, { paperId: legacyRecord().paperId }),
-    missing({ paperId: legacyRecord().paperId })]) {
-    await assert.rejects(h.store.decode(payloadHTML({ PAPER001: current })), /Invalid/);
-    await assert.rejects(h.store.encode({ PAPER001: current }), /Invalid/);
-    await assert.rejects(h.store.write({ "1:PAPER001": current }), /Invalid/);
-  }
-  const legacyMissing = await h.store.decode(payloadHTML({ PAPER001: missing() }, 1));
-  assert.equal(legacyMissing.PAPER001.status, "no-match");
-  assert.equal(Object.hasOwn(legacyMissing.PAPER001, "paperId"), false);
   assert.equal(h.writes.length, 0);
   await h.store.stop();
 });
@@ -526,5 +537,5 @@ test("stop unregisters notifications and cancels scheduled reads", async () => {
     try { await run(); }
     catch (error) { console.error("FAIL:", name); throw error; }
   }
-  console.log("Semantic Scholar note storage tests passed (" + tests.length + " scenarios).");
+  console.log("OpenAlex note storage tests passed (" + tests.length + " scenarios).");
 })().catch(error => { console.error(error); process.exitCode = 1; });

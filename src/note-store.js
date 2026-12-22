@@ -1,12 +1,12 @@
 (function (root) {
   "use strict";
 
-  const TITLE = "Semantic Scholar Citation Data";
-  const MARKER = "SSCC1:GZIP:";
+  const TITLE = "OpenAlex Citation Data";
+  const MARKER = "ZCCOA1:GZIP:";
+  const SCHEMA = { format: "zotero-citation-counts", version: 1, source: "openalex" };
   const LIMIT = 400000;
   const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
   const validKey = key => /^[A-Z0-9]{8}$/.test(key);
-  const validPaperID = value => typeof value === "string" && /^[a-f0-9]{40}$/i.test(value);
   const object = value => value && typeof value === "object" && !Array.isArray(value);
 
   function base64Encode(binary) {
@@ -64,9 +64,8 @@
       return this.Zotero.Libraries.getAll().filter(library => ["user", "group"].includes(library.libraryType));
     }
 
-    record(value, version = 2) {
+    record(value) {
       const allowed = ["title", "identifiers", "count", "updatedAt", "status"];
-      if (version === 1) allowed.push("paperId");
       if (!object(value) || Object.keys(value).some(key => !allowed.includes(key))
           || typeof value.title !== "string" || !this.match.normalizeTitle(value.title)
           || !Array.isArray(value.identifiers) || !value.identifiers.every(id => typeof id === "string" && id)
@@ -75,51 +74,50 @@
         throw new Error("Invalid citation record in the data note.");
       }
       const hasCount = Number.isSafeInteger(value.count) && value.count >= 0;
-      if ((!hasCount && !(value.status === "no-match" && value.count === undefined))
-          || (version === 1 && (hasCount ? !validPaperID(value.paperId) : value.paperId !== undefined))) {
-        throw new Error("Invalid citation count or legacy paper ID in the data note.");
+      if (!hasCount && !(value.status === "no-match" && value.count === undefined)) {
+        throw new Error("Invalid citation count in the OpenAlex data note.");
       }
-      const result = {
+      return {
         title: this.match.normalizeTitle(value.title), identifiers: [...value.identifiers],
-        // Old IDs are validated on read but no longer kept or written. Loading
-        // an old note only changes this in-memory representation, not the note.
         ...(hasCount ? { count: value.count } : {}),
         updatedAt: new Date(value.updatedAt).toISOString(),
         ...(value.status === "no-match" ? { status: "no-match" } : {})
       };
-      return result;
     }
 
-    schema(items, version = 2) {
+    schema(items) {
       const result = Object.create(null);
       if (!object(items)) throw new Error("Invalid citation note records.");
       for (const key of Object.keys(items).sort()) {
         if (!validKey(key)) throw new Error("Invalid Zotero item key in the citation note.");
-        result[key] = this.record(items[key], version);
+        result[key] = this.record(items[key]);
       }
-      return { format: "ss-citation-column-note", version: 2, source: "semantic-scholar", items: result };
+      return { ...SCHEMA, items: result };
     }
 
     async decode(html) {
-      if (typeof html !== "string" || !html.includes(MARKER)) return null;
+      if (typeof html !== "string") return null;
       // Note editors can add wrappers, line breaks, or harmless inline markup.
-      const text = html.replace(/<[^>]*>/g, "").replace(/&nbsp;|&#160;/gi, " ");
+      const text = html.replace(/<[^>]*>/g, "").replace(/&nbsp;|&#160;|\s/gi, "");
       const at = text.indexOf(MARKER);
-      const payload = text.slice(at + MARKER.length).replace(/\s/g, "");
-      if (at < 0 || text.indexOf(MARKER, at + MARKER.length) >= 0 || payload.length > LIMIT) {
-        throw new Error("Invalid citation note payload.");
+      // A library may sync notes from both plugin generations. Never merge
+      // their counts or replace a note containing both payloads.
+      if (at < 0) return null;
+      const payload = text.slice(at + MARKER.length);
+      if (text.includes("SSCC1:GZIP:") || payload.includes(MARKER) || payload.length > LIMIT) {
+        throw new Error("Invalid OpenAlex citation note payload.");
       }
       let parsed;
       try {
         const json = await this.Zotero.Utilities.Internal.gunzip(base64Decode(payload));
         parsed = JSON.parse(json);
       }
-      catch (_) { throw new Error("Could not read the Semantic Scholar citation data note."); }
-      if (!object(parsed) || parsed.format !== "ss-citation-column-note" || ![1, 2].includes(parsed.version)
-          || parsed.source !== "semantic-scholar" || Object.keys(parsed).some(key => !["format", "version", "source", "items"].includes(key))) {
-        throw new Error("Unsupported citation data note format.");
+      catch (_) { throw new Error("Could not read the OpenAlex citation data note."); }
+      if (!object(parsed) || parsed.format !== SCHEMA.format || parsed.version !== SCHEMA.version
+          || parsed.source !== SCHEMA.source || Object.keys(parsed).some(key => !["format", "version", "source", "items"].includes(key))) {
+        throw new Error("Unsupported OpenAlex citation data note format.");
       }
-      return this.schema(parsed.items, parsed.version).items;
+      return this.schema(parsed.items).items;
     }
 
     async encode(items) {
@@ -128,10 +126,10 @@
       const json = JSON.stringify(schema).replace(/[\u007f-\uffff]/g, character => "\\u" + character.charCodeAt(0).toString(16).padStart(4, "0"));
       const binary = await this.Zotero.Utilities.Internal.gzip(json);
       const html = '<div data-schema-version="9"><p>' + TITLE + '</p>'
-        + '<p>Managed by Semantic Scholar Citations. Keep this note to preserve and sync citation counts. Do not edit its data.</p>'
+        + '<p>Managed by Zotero Citation Counts. Keep this note to sync OpenAlex citation counts. Do not edit its data.</p>'
         + '<pre>' + MARKER + base64Encode(binary) + '</pre></div>';
       if (html.length > LIMIT) {
-        throw new Error("The Semantic Scholar citation data note is too large to save safely for Zotero sync.");
+        throw new Error("The OpenAlex citation data note is too large to save safely for Zotero sync.");
       }
       const decoded = await this.decode(html);
       if (JSON.stringify(this.schema(decoded)) !== JSON.stringify(schema)) {
@@ -202,7 +200,7 @@
             if ((type === "item" && ["add", "modify", "delete", "trash", "refresh"].includes(event))
                 || (type === "sync" && event === "finish")) this.scheduleReload();
           }
-        }, ["item", "sync"], "ss-citation-column-notes");
+        }, ["item", "sync"], "zotero-citation-counts-notes");
       }
       return this.reload();
     }

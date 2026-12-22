@@ -29,26 +29,12 @@
   }
 
   function normalizeTitle(value) {
-    // This is also the persisted title signature. Keep it stable so old and
-    // new plugin versions can share the same citation notes without migration.
+    // This normalized form is a note signature. Exact matching uses the displayed title.
     return plainTitle(value).normalize("NFKC").toLowerCase()
       // Keep model letters and version digits while allowing typography spaces.
       .replace(/(\p{L})(\p{N})/gu, "$1 $2")
       .replace(/(\p{N})(\p{L})/gu, "$1 $2")
       .replace(/[^\p{L}\p{N}]+/gu, " ").trim().replace(/\s+/g, " ");
-  }
-
-  function comparisonTitle(value) {
-    // Word-internal apostrophes are optional only during comparison. Keep
-    // the persisted signature and real word boundaries unchanged.
-    return normalizeTitle(plainTitle(value).normalize("NFKC")
-      .replace(/(\p{L})['\u2018\u2019\u02bc](?=\p{L})/gu, "$1"));
-  }
-
-  function titlesEqual(left, right) {
-    const title = normalizeTitle(left);
-    if (!title) return false;
-    return title === normalizeTitle(right) || comparisonTitle(left) === comparisonTitle(right);
   }
 
   function decodeIdentifier(value) {
@@ -94,53 +80,190 @@
     return result;
   }
 
-  function matchesTitle(paper, result) {
-    if (!paper || !result) return false;
-    if (titlesEqual(paper.title, result.title)) return true;
-    const left = comparisonTitle(paper.title).split(" ");
-    const right = comparisonTitle(result.title).split(" ");
-    const budget = left.length >= 13 ? 4 : Math.min(left.length, right.length) >= 6 ? 1 : 0;
-    if (!budget || Math.abs(left.length - right.length) > budget) return false;
-    // Count the minimum token insertions, deletions, and substitutions.
-    // Only cells within the edit budget of the diagonal can qualify.
-    const outside = budget + 1;
-    let previous = new Map();
-    for (let j = 0; j <= Math.min(right.length, budget); j++) previous.set(j, j);
-    for (let i = 1; i <= left.length; i++) {
-      const current = new Map();
-      if (i <= budget) current.set(0, i);
-      let best = outside;
-      for (let j = Math.max(1, i - budget); j <= Math.min(right.length, i + budget); j++) {
-        const edits = Math.min(
-          (previous.get(j) ?? outside) + 1,
-          (current.get(j - 1) ?? outside) + 1,
-          (previous.get(j - 1) ?? outside) + (left[i - 1] === right[j - 1] ? 0 : 1)
-        );
-        current.set(j, edits);
-        best = Math.min(best, edits);
+  // Identifiers from secondary locations matter for works with more than one DOI.
+  function workIdentifiers(work) {
+    const ids = new Set(identifiers({ DOI: work?.doi, archiveID: work?.ids?.arxiv }));
+    for (const id of identifiers({ DOI: work?.ids?.doi })) ids.add(id);
+    for (const loc of work?.locations || []) {
+      for (const id of identifiers({ DOI: loc?.doi, url: loc?.landing_page_url, archiveID: loc?.pdf_url })) {
+        ids.add(id);
       }
-      if (best > budget) return false;
-      previous = current;
     }
-    return (previous.get(right.length) ?? outside) <= budget;
+    return [...ids];
   }
 
-  function chooseTitleMatch(paper, results) {
-    if (!Array.isArray(results)) return null;
-    const eligible = results.filter(result => result && typeof result.paperId === "string"
-      && result.paperId.trim() && matchesTitle(paper, result));
-    if (!eligible.length) return null;
-    const exact = eligible.filter(result => titlesEqual(paper.title, result.title));
-    const matches = exact.length ? exact : eligible;
-    const first = matches[0];
-    // Multiple matching records are still ambiguous unless the
-    // API identifies them as the same paper and reports a consistent count.
-    if (!matches.every(result => result.paperId === first.paperId
-        && result.citationCount === first.citationCount)) return null;
-    return first;
+  function workURLs(work) {
+    const urls = new Set();
+    for (const loc of work?.locations || []) {
+      for (const value of [loc?.landing_page_url, loc?.pdf_url]) {
+        if (typeof value === "string" && value) urls.add(value);
+      }
+    }
+    return [...urls];
   }
 
-  const api = Object.freeze({ plainTitle, normalizeTitle, titlesEqual, identifiers, matchesTitle, chooseTitleMatch });
+  // Build public publisher URL variants from the paper's identifier. Never
+  // forward an arbitrary Zotero URL, a fragment, or unrelated query parameters.
+  function publicationURLs(paper) {
+    const parts = /^https?:\/\/(?:www\.)?([a-z0-9.-]+)(\/[^?#\s]*)(?:\?([^#\s]*))?(?:#.*)?$/i
+      .exec(String(paper?.url || "").trim());
+    if (!parts) return [];
+    const host = parts[1].toLowerCase(), path = parts[2];
+    if (host === "openreview.net" && /^\/(?:forum|pdf)\/?$/.test(path)) {
+      const id = /(?:^|&)id=([\w-]+)(?:&|$)/.exec(parts[3] || "")?.[1];
+      return id ? ["forum", "pdf"].flatMap(page => [
+        "https://openreview.net/" + page + "?id=" + id,
+        "https://www.openreview.net/" + page + "?id=" + id
+      ]) : [];
+    }
+    if (["proceedings.neurips.cc", "proceedings.iclr.cc", "papers.nips.cc"].includes(host)) {
+      const m = /^\/(?:paper_files\/)?paper\/(\d{4})\/(?:file|hash)\/([a-f\d]{32})-(?:Paper|Abstract)(-[\w-]+)?\.(?:html|pdf)$/i.exec(path);
+      if (!m) return [];
+      const web = "https://" + (host === "papers.nips.cc" ? "proceedings.neurips.cc" : host);
+      const [,year,id,suffix = ""] = m;
+      return ["/paper_files/paper/", "/paper/"].flatMap(folder => [
+        web + folder + year + "/hash/" + id + "-Abstract" + suffix + ".html",
+        web + folder + year + "/file/" + id + "-Paper" + suffix + ".pdf"
+      ]);
+    }
+    if (host === "proceedings.mlr.press") {
+      const m = /^\/(v\d+)\/([\w-]+)(?:\/\2)?\.(?:html|pdf)$/.exec(path);
+      if (!m) return [];
+      const base = host + "/" + m[1] + "/" + m[2];
+      return ["https://", "http://"].flatMap(protocol => [
+        protocol + base + ".html", protocol + base + "/" + m[2] + ".pdf", protocol + base + ".pdf"
+      ]);
+    }
+    if (host === "jmlr.org") {
+      const m = /^\/papers\/v(?:olume)?(\d+)\/([\w-]+)(?:\/\2)?\.(?:html|pdf)$/.exec(path);
+      if (!m) return [];
+      const [,volume,id] = m;
+      return ["https://", "http://"].flatMap(protocol => [
+        protocol + host + "/papers/v" + volume + "/" + id + ".html",
+        protocol + host + "/papers/volume" + volume + "/" + id + "/" + id + ".pdf"
+      ]);
+    }
+    if (host === "aclanthology.org") {
+      const m = /^\/((?:[A-Z]\d{2}-\d+|\d{4}\.[\w.-]+\.\d+))(?:\.pdf)?\/?$/i.exec(path);
+      if (!m) return [];
+      const id = m[1];
+      const urls = ["https://" + host + "/" + id + "/", "https://" + host + "/" + id + ".pdf"];
+      if (/^[A-Z]/.test(id)) {
+        urls.push("http://anthology.aclweb.org/" + id[0] + "/" + id.slice(0, 3) + "/" + id + ".pdf");
+      }
+      return urls;
+    }
+    return [];
+  }
+
+  // Resolve an ambiguous identifier by source only. An arXiv URL in an
+  // unrelated institutional repository is insufficient evidence on its own.
+  function sourceMatches(paper, work, identifier) {
+    if (!paper || !work || !identifier) return false;
+    const urls = publicationURLs(paper);
+    const isPublication = ["journalArticle", "conferencePaper"].includes(paper.itemType);
+    if (isPublication || /^(?:URL:)?https?:\/\//i.test(identifier)) {
+      const venueKey = s => normalizeTitle(s).replace(/ /g, "");
+      const venues = [paper.publicationTitle, paper.proceedingsTitle, paper.conferenceName]
+        .map(venueKey).filter(Boolean);
+      return (work.locations || []).some(loc => loc?.version === "publishedVersion" && (
+        urls.includes(loc.landing_page_url) || urls.includes(loc.pdf_url)
+        || venues.includes(venueKey(loc.source?.display_name)) || venues.includes(venueKey(loc.raw_source_name))
+      ));
+    }
+    const target = identifier.toLowerCase().replace(/^doi:10\.48550\/arxiv\./, "arxiv:");
+    const own = identifiers({ DOI: work.ids?.doi || work.doi, archiveID: work.ids?.arxiv });
+    return own.some(value => value.toLowerCase() === target);
+  }
+
+  function titlesEqual(left, right) {
+    const title = plainTitle(left);
+    return !!title && title.toLowerCase() === plainTitle(right).toLowerCase();
+  }
+
+  function titleOverlap(left, right) {
+    const words = value => plainTitle(value).normalize("NFKC").toLowerCase().match(/[\p{L}\p{N}]+/gu) || [];
+    const a = words(left), b = words(right);
+    if (!a.length || !b.length) return 0;
+    // Consume each occurrence at most once, independently of word order.
+    const counts = new Map();
+    for (const word of a) counts.set(word, (counts.get(word) || 0) + 1);
+    let common = 0;
+    for (const word of b) {
+      if (counts.get(word)) {
+        counts.set(word, counts.get(word) - 1);
+        common++;
+      }
+    }
+    return common / Math.min(a.length, b.length);
+  }
+
+  const pinyin = root.CitationPinyin || (typeof require === "function" ? require("./pinyin.js") : null);
+
+  function nameKey(name) {
+    const parts = name.normalize("NFKC").split(",");
+    if (parts.length === 2) name = parts[1] + " " + parts[0];
+    else name = parts.join(",");
+    return name.toLowerCase().replace(/\./g, "").replace(/’/g, "'").trim().replace(/\s+/g, " ");
+  }
+
+  function namesMatch(a, b) {
+    if (!a || !b) return false;
+    if (a === b) return true;
+    // Only a single omitted middle initial can differ. Two conflicting
+    // initials, an initial in place of a given name, or a longer name fail.
+    const [shorter, longer] = [a.split(" "), b.split(" ")].sort((x, y) => x.length - y.length);
+    return shorter.length === 2 && longer.length === 3 && shorter[0].length > 1
+      && /^[a-z]$/.test(longer[1]) && shorter[0] === longer[0] && shorter[1] === longer[2];
+  }
+
+  function authorMatches(paper, work) {
+    const local = paper?.firstAuthor, primary = work?.authorships?.[0];
+    if (!local || !primary || (primary.author_position && primary.author_position !== "first")) return false;
+    const given = (local.firstName || "").trim(), family = (local.lastName || "").trim();
+    const full = (local.name || "").trim() || (local.fieldMode === 1 ? family : "");
+    if (!full && !(family && given)) return false;
+    const candidates = [primary.raw_author_name, primary.author?.display_name]
+      .filter(s => typeof s === "string" && s.trim());
+    const localName = nameKey(full || given + " " + family);
+    if (candidates.some(name => namesMatch(localName, nameKey(name)))) return true;
+    // Single-field Chinese names are in family-first order. For structured
+    // creators, retain the family/given boundary regardless of display order.
+    const han = (full || family + given).replace(/\s+/g, "");
+    if (!/^\p{Script=Han}{2,6}$/u.test(han)) return false;
+    if (candidates.some(name => name.replace(/[\s,]/g, "") === han)) return true;
+    if (!pinyin) return false;
+    const roman = pinyin(han);
+    if (!roman) return false;
+    return candidates.some(name => {
+      const latin = name.normalize("NFD").replace(/\p{M}/gu, "").toLowerCase().trim();
+      if (!/^[a-z\s,'’-]+$/.test(latin)) return false;
+      const parts = latin.split(",");
+      const letters = text => text.replace(/[^a-z]/g, "");
+      if (parts.length === 2) return roman === letters(latin);
+      const words = latin.split(/\s+/);
+      return words.length >= 2 && (roman === letters(latin) || roman === letters(words.at(-1) + words.slice(0, -1).join("")));
+    });
+  }
+
+  function chooseWork(paper, works, fuzzy = false) {
+    let best = null;
+    for (const work of works || []) {
+      if (!work?.id || !authorMatches(paper, work)) continue;
+      if (fuzzy ? titleOverlap(paper.title, work.title) < 0.75 : !titlesEqual(paper.title, work.title)) continue;
+      if (!Number.isSafeInteger(work.cited_by_count) || work.cited_by_count < 0) {
+        throw new Error("OpenAlex returned an invalid citation count.");
+      }
+      if (!best || work.cited_by_count > best.cited_by_count
+          || (work.cited_by_count === best.cited_by_count && work.id < best.id)) best = work;
+    }
+    return best;
+  }
+
+  const api = Object.freeze({
+    plainTitle, normalizeTitle, titlesEqual, identifiers, workIdentifiers, workURLs,
+    publicationURLs, sourceMatches, titleOverlap, authorMatches, chooseWork
+  });
   root.SSCitationMatch = api;
   if (typeof module !== "undefined" && module.exports) module.exports = api;
 })(globalThis);

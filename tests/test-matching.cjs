@@ -4,12 +4,6 @@ const assert = require("node:assert/strict");
 const match = require("../src/matching.js");
 const tests = [];
 const test = (name, run) => tests.push({ name, run });
-const paper = { title: "Attention Is All You Need", year: "2017", authors: ["Vaswani"] };
-const candidate = (changes = {}) => ({
-  paperId: "204e3073870fae3d05bcbc2f6a8e263d9b72e776", title: paper.title,
-  year: 2017, authors: [{ name: "Ashish Vaswani" }], citationCount: 100, ...changes
-});
-
 test("markup is removed without losing k-parity or changing math text", () => {
   const original = 'Tuning the implicit regularizer: Insights from <span class="nocase">k</span>-parity';
   assert.equal(match.plainTitle(original), "Tuning the implicit regularizer: Insights from k-parity");
@@ -18,56 +12,7 @@ test("markup is removed without losing k-parity or changing math text", () => {
   assert.equal(match.plainTitle("a < b and c > d; <unknown>"), "a < b and c > d; <unknown>");
   assert.equal(match.plainTitle("&#xD800; &#x110000; &#0;"), "&#xD800; &#x110000; &#0;");
   assert.equal(match.plainTitle("A<br>B &amp; C"), "A B & C");
-  assert.ok(match.matchesTitle({ title: original }, { title: "Tuning the implicit regularizer: Insights from k-Parity" }));
-});
-
-test("GLM typography spaces normalize and the word-count rule also applies to versions", () => {
-  const title = "GLM-4.5V and GLM-4.1V-thinking: Towards versatile multimodal reasoning";
-  assert.ok(match.matchesTitle({ title }, { title: "Glm-4.5 v and glm-4.1 v-thinking: Towards versatile multimodal reasoning" }));
-  assert.ok(match.matchesTitle({ title }, { title: title.replace("4.5", "4.6") }), "long titles have no extra version-number restriction");
-  assert.ok(!match.matchesTitle({ title: "Insights from k-parity" }, { title: "Insights from parity" }));
-  assert.ok(match.matchesTitle({ title: "Olmo 3" }, { title: "OLMo3" }));
-  assert.ok(!match.matchesTitle({ title: "Olmo 3" }, { title: "OLMo 3: New capabilities" }));
-});
-
-test("word-internal apostrophes match omitted punctuation without changing stored signatures", () => {
-  const title = "Whats in my human feedback? Learning interpretable descriptions of preference data";
-  for (const apostrophe of ["'", "\u2018", "\u2019", "\u02bc", "\uff07", "&apos;", "&#39;", "&#x2019;"]) {
-    const remote = title.replace("Whats", "What" + apostrophe + "s");
-    assert.ok(match.titlesEqual(title, remote), apostrophe);
-    assert.ok(match.titlesEqual(remote, title), apostrophe);
-    assert.ok(match.matchesTitle({ title, year: "2026", authors: ["Movva"] },
-      candidate({ title: remote, year: 2025, authors: [{ name: "Rajiv Movva" }] })));
-  }
-  assert.equal(match.normalizeTitle("What's In My Human Feedback?"), "what s in my human feedback");
-  assert.equal(match.normalizeTitle("Whats In My Human Feedback?"), "whats in my human feedback");
-  assert.ok(match.titlesEqual("What's next", "What s next"), "retain previously accepted punctuation matches");
-  assert.ok(match.titlesEqual("l'esprit d'entreprise", "lesprit dentreprise"));
-  assert.ok(match.titlesEqual("a'b'c", "abc"));
-});
-
-test("apostrophe handling does not join real words or accept different title versions", () => {
-  for (const [left, right] of [
-    ["What s next", "Whats next"], ["'What' s next", "Whats next"],
-    ["What-s next", "Whats next"], ["What’s next: A survey", "Whats next"],
-    ["Resa: Efficient reasoning models via SAEs", "Resa: Transparent reasoning models via SAEs"],
-    ["Large language models", "Large language model"],
-    ["Optimization of LLM agents", "Optimization for LLM agents"]
-  ]) assert.ok(!match.titlesEqual(left, right), left + " vs " + right);
-  assert.ok(!match.titlesEqual("", ""));
-  assert.ok(!match.titlesEqual("...", "!"));
-});
-
-test("apostrophe matches ignore author/year differences while conflicting results remain ambiguous", () => {
-  const local = { title: "Whats next", year: "2026", authors: ["Movva"] };
-  const found = candidate({ title: "What's next", year: 2025, authors: [{ name: "Rajiv Movva" }] });
-  assert.equal(match.chooseTitleMatch(local, [found]), found);
-  assert.equal(match.chooseTitleMatch(local, [found, candidate({ ...found, paperId: "another" })]), null);
-  assert.ok(match.matchesTitle(local, { ...found, year: 2022 }));
-  assert.ok(match.matchesTitle(local, { ...found, authors: [{ name: "Someone Else" }] }));
-  assert.ok(match.matchesTitle({ ...local, authors: ["Anonymous"] }, found));
-  assert.ok(match.matchesTitle({ title: "Exact title", authors: ["OBrien"] },
-    candidate({ title: "Exact title", authors: [{ name: "Pat O'Brien" }] })), "author differences do not constrain title matching");
+  assert.ok(match.titlesEqual(original, "Tuning the implicit regularizer: Insights from k-Parity"));
 });
 
 test("DOI, DOI URL and prefix normalize and duplicate DOI values collapse", () => {
@@ -101,195 +46,153 @@ test("invalid or unrelated IDs are not guessed and Extra is not consulted", () =
   assert.deepEqual(match.identifiers({ DOI: "10.1000/test", url: "https://arxiv.org/abs/2512.13961" }), ["DOI:10.1000/test", "ARXIV:2512.13961"]);
 });
 
-test("short titles require exact normalized text without author or year conditions", () => {
-  assert.ok(match.matchesTitle(paper, candidate()));
-  assert.ok(match.matchesTitle(paper, candidate({ year: 2019 })));
-  assert.ok(match.matchesTitle(paper, candidate({ year: 2020 })));
-  assert.ok(match.matchesTitle(paper, candidate({ authors: [{ name: "Someone Else" }] })));
-  assert.ok(match.matchesTitle(paper, candidate({ authors: [{ name: "Vaswanian Researcher" }] })));
-  assert.ok(!match.matchesTitle(paper, candidate({ title: "Attention Is All You Needed" })));
-  assert.ok(!match.matchesTitle(paper, candidate({ title: "Attention Is All You Need: A Survey" })));
-  assert.ok(match.matchesTitle(paper, candidate({ year: null, authors: [] })));
-  assert.ok(match.matchesTitle({ title: paper.title }, candidate()));
-  assert.ok(match.matchesTitle({ title: paper.title, authors: ["García"] }, candidate({ authors: [{ name: "Ana Garcia" }] })));
-  assert.ok(!match.matchesTitle({ title: "" }, { title: "" }));
-  assert.ok(!match.matchesTitle(paper, null));
+const paper = { title: "Method: a new way to learn", firstAuthor: { firstName: "Ada", lastName: "Smith" } };
+const work = (id, count, name = "Smith, Ada", title = paper.title) => ({
+  id: "https://openalex.org/W" + id, title, cited_by_count: count,
+  authorships: [{ author_position: "first", raw_author_name: name }]
 });
 
-test("the shorter title must reach six words before a one-word difference is allowed", () => {
-  const five = "one two three four five";
-  const six = five + " six";
-  const seven = six + " seven";
-  const eight = seven + " eight";
-  const matches = (left, right) => match.matchesTitle({ title: left }, { title: right });
-  assert.ok(matches(five, five));
-  assert.ok(!matches(five, five.replace("five", "other")));
-  assert.ok(!matches(five, six));
-  assert.ok(!matches(six, five));
-  assert.ok(matches(six, six));
-  assert.ok(matches(six, six.replace("six", "other")));
-  assert.ok(matches(six, seven));
-  assert.ok(matches(seven, six));
-  assert.ok(!matches(six, six.replace("five six", "other different")));
-  assert.ok(!matches(six, eight));
-  assert.ok(!matches(eight, six));
-  assert.ok(matches(seven, seven.replace("seven", "other")));
-  assert.ok(matches(seven, eight));
-  assert.ok(matches(eight, seven));
-  assert.ok(!matches(seven, eight + " nine"));
-  assert.ok(!matches(eight + " nine", seven));
+test("exact titles compare visible words without normalizing punctuation or spacing around version numbers", () => {
+  assert.ok(match.titlesEqual("WHY &amp; How", "Why & How"));
+  assert.ok(!match.titlesEqual("What's next?", "Whats next?"));
+  assert.ok(!match.titlesEqual("Model 2", "Model2"));
+  assert.ok(!match.titlesEqual("Scope", "Scope: new findings"));
+  assert.ok(!match.titlesEqual("", ""));
+  assert.equal(match.normalizeTitle("What's next? Model2"), "what s next model 2");
+  assert.equal(match.normalizeTitle("GLM-4.5V"), match.normalizeTitle("Glm 4.5 v"));
 });
 
-test("long titles allow one insertion deletion or substitution anywhere but not two changes", () => {
-  const words = "one two three four five six seven eight nine ten eleven".split(" ");
-  const title = words.join(" ");
-  for (const index of [0, 5, 10]) {
-    const replaced = [...words];
-    replaced[index] = "different";
-    assert.ok(match.matchesTitle({ title }, { title: replaced.join(" ") }));
+test("identifier lookup accepts secondary location DOI and arXiv records, never invents IDs", () => {
+  const w = {
+    doi: "https://doi.org/10.1000/XYZ", ids: { doi: "10.1000/xyz", arxiv: "https://arxiv.org/abs/2404.01234" },
+    locations: [
+      { doi: "https://doi.org/10.1000/ORIGINAL" },
+      { landing_page_url: "https://arxiv.org/abs/2310.00001v2" },
+      { pdf_url: "http://arxiv.org/pdf/2109.00011.pdf" },
+      { landing_page_url: "http://example.org/?q=2203.12345" }, null
+    ]
+  };
+  assert.deepEqual(match.workIdentifiers(w),
+    ["DOI:10.1000/xyz", "ARXIV:2404.01234", "DOI:10.1000/original", "ARXIV:2310.00001", "ARXIV:2109.00011"]);
+  assert.deepEqual(match.workIdentifiers({}), []);
+  assert.deepEqual(match.workURLs(w), w.locations.flatMap(loc => [loc?.landing_page_url, loc?.pdf_url]).filter(Boolean));
+});
+
+test("multiple identifier hits are resolved by source, not author, citation count, or unrelated repository links", () => {
+  const id = "ARXIV:1907.11692", uri = "https://arxiv.org/abs/1907.11692";
+  const preprint = { itemType: "document", url: uri };
+  const stray = { ...work(1, 12345), locations: [{ landing_page_url: uri, version: "submittedVersion" }] };
+  const actual = { ...work(2, 0), ids: { arxiv: uri } };
+  assert.ok(match.workIdentifiers(stray).includes(id));
+  assert.ok(!match.sourceMatches(preprint, stray, id));
+  assert.ok(match.sourceMatches(preprint, actual, id));
+  assert.ok(match.sourceMatches(preprint, { doi: "https://doi.org/10.48550/arXiv.1907.11692" }, id));
+  assert.ok(match.sourceMatches({ itemType: "document" }, { doi: "10.1000/XYZ" }, "DOI:10.1000/xyz"));
+  const journal = { itemType: "journalArticle", publicationTitle: "Z Journal" };
+  const venue = { version: "publishedVersion", raw_source_name: "Z journal" };
+  assert.ok(match.sourceMatches(journal, { locations: [venue] }, id));
+  assert.ok(!match.sourceMatches(journal, { locations: [{ ...venue, version: "submittedVersion" }] }, id));
+  assert.ok(!match.sourceMatches(journal, { locations: [{ ...venue, raw_source_name: "ZZ Journal" }] }, id));
+  assert.ok(!match.sourceMatches(journal, actual, id));
+  const conf = { itemType: "conferencePaper", url: "https://openreview.net/forum?id=sample123" };
+  assert.ok(match.sourceMatches(conf, { locations: [{ ...venue, landing_page_url: "https://openreview.net/pdf?id=sample123" }] }, id));
+});
+
+test("publication variants accept abstract, paper and PDF paths while preserving the publisher's ID", () => {
+  const urls = url => match.publicationURLs({ url });
+  const hash = "abcd".repeat(8);
+  for (const [host, year, suffix] of [
+    ["proceedings.neurips.cc", 1999, ""], ["proceedings.iclr.cc", 2024, "-Conference"]
+  ]) {
+    const base = "https://" + host + "/paper_files/paper/" + year;
+    const pdf = base + "/file/" + hash + "-Paper" + suffix + ".pdf";
+    const page = base + "/hash/" + hash + "-Abstract" + suffix + ".html";
+    assert.ok(urls(pdf).includes(page));
+    assert.ok(urls(page).includes(pdf));
   }
-  for (const index of [0, 5, 11]) {
-    const inserted = [...words];
-    inserted.splice(index, 0, "additional");
-    assert.ok(match.matchesTitle({ title }, { title: inserted.join(" ") }));
-    assert.ok(match.matchesTitle({ title: inserted.join(" ") }, { title }));
+  assert.ok(urls("https://openreview.net/forum?noteId=abc&id=A42b-3#anchor").includes("https://openreview.net/pdf?id=A42b-3"));
+  assert.ok(urls("https://proceedings.mlr.press/v107/smith19a.html").includes("http://proceedings.mlr.press/v107/smith19a/smith19a.pdf"));
+  assert.ok(urls("http://jmlr.org/papers/v23/20-045.html").includes("https://jmlr.org/papers/volume23/20-045/20-045.pdf"));
+  assert.ok(urls("https://aclanthology.org/W04-1234/").includes("http://anthology.aclweb.org/W/W04/W04-1234.pdf"));
+  assert.ok(urls("https://aclanthology.org/2022.acl-long.25.pdf").includes("https://aclanthology.org/2022.acl-long.25/"));
+});
+
+test("publication queries never forward arbitrary URLs or access tokens", () => {
+  for (const url of ["", "file:///local.txt", "https://openreview.net.evil.test/forum?id=x",
+    "https://user:secret@openreview.net/forum?id=x", "https://openreview.net/private?id=x",
+    "https://example.org/article", "https://openreview.net/forum?id=abc%26token%3Dx",
+    "https://jmlr.org/papers/private/secret", "http://aclanthology.org/?secret=abc"]) {
+    assert.deepEqual(match.publicationURLs({ url }), [], url);
   }
-  const replacedTwice = [...words];
-  replacedTwice[0] = "different";
-  replacedTwice[10] = "additional";
-  assert.ok(!match.matchesTitle({ title }, { title: replacedTwice.join(" ") }));
-  const swapped = [...words];
-  [swapped[5], swapped[6]] = [swapped[6], swapped[5]];
-  assert.ok(!match.matchesTitle({ title }, { title: swapped.join(" ") }), "a transposition costs two word edits");
+  for (const url of ["https://openreview.net/forum?id=Public&token=secret",
+    "https://aclanthology.org/2024.acl-long.3/?session=secret"]) {
+    const result = match.publicationURLs({ url });
+    assert.ok(result.length && result.every(v => !v.includes("secret")));
+  }
 });
 
-test("repeated words and apostrophes do not inflate the one-word allowance", () => {
-  const repeated = Array(11).fill("alpha").join(" ");
-  const once = [...Array(5).fill("alpha"), "beta", ...Array(5).fill("alpha")].join(" ");
-  const twice = [...Array(4).fill("alpha"), "beta", "beta", ...Array(5).fill("alpha")].join(" ");
-  assert.ok(match.matchesTitle({ title: repeated }, { title: once }));
-  assert.ok(!match.matchesTitle({ title: repeated }, { title: twice }));
-  assert.ok(match.matchesTitle({ title: repeated }, { title: repeated + " alpha" }));
-  const five = "What's one two three four";
-  assert.ok(match.matchesTitle({ title: five }, { title: five.replace("What's", "Whats") }));
-  assert.ok(!match.matchesTitle({ title: five }, { title: five.replace("four", "other") }));
-  const six = five + " five";
-  assert.ok(match.matchesTitle({ title: six }, { title: six.replace("What's", "Whats") }));
-  assert.ok(match.matchesTitle({ title: six }, { title: six.replace("five", "other") }));
-  const seven = six + " six";
-  assert.ok(match.matchesTitle({ title: seven }, { title: seven.replace("five", "other") }));
+test("check raw and display names of first author only, even for a single title hit", () => {
+  const other = work(2, 300, "Smith, Ben");
+  other.authorships.push({ author_position: "last", raw_author_name: "Ada Smith" });
+  assert.ok(!match.authorMatches(paper, other));
+  assert.equal(match.chooseWork(paper, [other]), null);
+  assert.ok(!match.authorMatches({ firstAuthor: { lastName: "Smith" } }, other));
+  assert.ok(!match.authorMatches({}, other));
+  assert.ok(!match.authorMatches(paper, {}));
+  other.authorships[0].author = { display_name: "ADA Smith" };
+  assert.ok(match.authorMatches(paper, other));
+  other.authorships[0].author_position = "middle";
+  assert.ok(!match.authorMatches(paper, other));
+  assert.ok(match.authorMatches({ firstAuthor: { name: "The Group" } }, work(3, 1, "The Group")));
 });
 
-test("only the local title reaching thirteen words unlocks four edits", () => {
-  const words = "one two three four five six seven eight nine ten eleven twelve thirteen".split(" ");
-  const twelve = words.slice(0, 12).join(" ");
-  const thirteen = words.join(" ");
-  const fourChanges = tokens => tokens.map((word, index) => [0, 3, 6, 10].includes(index) ? "changed" : word).join(" ");
-  const matches = (left, right) => match.matchesTitle({ title: left }, { title: right });
-  assert.ok(!matches(twelve, fourChanges(words.slice(0, 12))));
-  assert.ok(matches(thirteen, fourChanges(words)));
-  assert.ok(matches(thirteen, words.slice(4).join(" ")), "a 13-word local title may delete four words even if the candidate has nine");
-  assert.ok(!matches(words.slice(4).join(" "), thirteen), "the longer remote title does not unlock the top tier");
-  assert.ok(!matches(twelve, twelve + " extra added more words"));
-  assert.ok(!matches("one two three four five", "one two three four other"));
-  assert.ok(!matches("one two three four five six", "one two three four five"), "the existing shorter-title six-word boundary remains unchanged");
-  const apostropheTwelve = "What's one two three four five six seven eight nine ten eleven";
-  const changedTwelve = apostropheTwelve.replace("one two three four", "first second third fourth");
-  assert.ok(!matches(apostropheTwelve, changedTwelve), "a word-internal apostrophe must not inflate twelve comparison words into thirteen");
-  assert.ok(matches(apostropheTwelve + " twelve", changedTwelve + " twelve"));
+test("allow one missing middle initial only, without relying on additional authors", () => {
+  assert.ok(match.authorMatches(paper, work(1, 1, "Smith, Ada M.")));
+  const initial = { firstAuthor: { firstName: "Ada M.", lastName: "Smith" } };
+  assert.ok(match.authorMatches(initial, work(1, 1, "Ada Smith")));
+  for (const mismatch of ["Ada N. Smith", "Ada Mary Smith", "A. M. Smith", "Ada M. Smithson"]) {
+    assert.ok(!match.authorMatches(initial, work(1, 1, mismatch)));
+  }
 });
 
-test("four-word tolerance counts the minimum mixed edits and rejects five", () => {
-  const words = "one two three four five six seven eight nine ten eleven twelve thirteen".split(" ");
-  const title = words.join(" ");
-  const matches = remote => match.matchesTitle({ title }, { title: remote.join(" ") });
-  for (const edits of [4, 5]) {
-    const substitutions = words.map((word, index) => index < edits ? "changed" : word);
-    const insertions = [...words.slice(0, 6), ...Array(edits).fill("added"), ...words.slice(6)];
-    const deletions = [...words.slice(0, 3), ...words.slice(3 + edits)];
-    for (const remote of [substitutions, insertions, deletions]) {
-      assert.equal(matches(remote), edits === 4, remote.join(" "));
+test("support Mandarin pinyin on both structured and single-field names", () => {
+  for (const firstAuthor of [{ fieldMode: 1, lastName: "王小明" }, { name: "王小明" }, { firstName: "小明", lastName: "王" }]) {
+    for (const name of ["Wang, Xiaoming", "Xiao-Ming Wang", "Xiaoming Wang", "王小明"]) {
+      assert.ok(match.authorMatches({ firstAuthor }, work(1, 2, name)), name);
     }
+    assert.ok(!match.authorMatches({ firstAuthor }, work(1, 2, "Wang, Xiaomin")));
   }
-  const mixed = words.slice(2);
-  mixed.splice(3, 0, "added");
-  mixed.push("extra");
-  assert.ok(matches(mixed), "two deletions and two insertions must not become a long sequence of greedy substitutions");
-  const fifthEdit = [...mixed];
-  fifthEdit[fifthEdit.indexOf("ten")] = "changed";
-  assert.ok(!matches(fifthEdit));
-  const repeated = "alpha beta alpha beta gamma delta epsilon zeta eta theta iota kappa lambda".split(" ");
-  const shifted = [...repeated.slice(1), "omega"];
-  assert.ok(match.matchesTitle({ title: repeated.join(" ") }, { title: shifted.join(" ") }));
 });
 
-test("Ohana's thirteen-word local title accepts its four-edit eleven-word candidate", () => {
-  const local = "The agent ohana: Designing unified data and training pipeline for effective agent learning";
-  const remote = "AgentOhana: Design Unified Data and Training Pipeline for Effective Agent Learning";
-  assert.equal(match.normalizeTitle(local).split(" ").length, 13);
-  assert.equal(match.normalizeTitle(remote).split(" ").length, 11);
-  assert.ok(!match.titlesEqual(local, remote));
-  assert.ok(match.matchesTitle({ title: local }, { title: remote }));
-  assert.ok(!match.matchesTitle({ title: remote }, { title: local }), "an eleven-word local title still permits only one edit");
-  assert.ok(!match.matchesTitle({ title: local }, { title: remote.replace("Effective", "Reliable") }));
+test("word overlap divides the multiset intersection by the shorter title length", () => {
+  assert.equal(match.titleOverlap("a-a a a", "A b c d"), 1 / 4);
+  assert.equal(match.titleOverlap("A, B, C, D", "D C-B, E F G"), 3 / 4);
+  assert.equal(match.titleOverlap("two words in order", "in two"), 1);
+  assert.equal(match.titleOverlap("... —", "something"), 0);
+  assert.equal(match.titleOverlap("x x x y", "x y y"), 2 / 3);
+  assert.equal(match.titleOverlap("model2", "model 2"), 0);
 });
 
-test("long-title matching adds no author year numeric or single-letter restrictions", () => {
-  const title = "one two three four five six seven eight nine ten k";
-  const local = { title, year: "2026", authors: ["Anonymous"] };
-  assert.ok(match.matchesTitle(local, candidate({ title: title.replace(/k$/, "q"), year: 1900,
-    authors: [{ name: "A Different Author" }] })));
-  const version = title.replace(/k$/, "3");
-  assert.ok(match.matchesTitle({ title: version }, { title: version.replace(/3$/, "4") }));
-  assert.ok(match.matchesTitle(local, { title, authors: [], year: null }));
-});
-
-test("exact candidates take priority and multiple fuzzy records remain ambiguous", () => {
-  const local = { title: "one two three four five six seven eight nine ten eleven" };
-  const exact = candidate({ title: local.title });
-  const fuzzy = candidate({ title: local.title.replace("eleven", "other"), paperId: "another" });
-  const alsoFuzzy = candidate({ title: local.title.replace("one", "different"), paperId: "third" });
-  assert.ok(!match.titlesEqual(local.title, fuzzy.title), "exact helper remains exact");
-  assert.equal(match.chooseTitleMatch(local, [fuzzy, exact]), exact);
-  assert.equal(match.chooseTitleMatch(local, [exact, fuzzy]), exact);
-  assert.equal(match.chooseTitleMatch(local, [fuzzy]), fuzzy);
-  assert.equal(match.chooseTitleMatch(local, [fuzzy, { ...fuzzy }]), fuzzy);
-  assert.equal(match.chooseTitleMatch(local, [fuzzy, alsoFuzzy]), null);
-  assert.equal(match.chooseTitleMatch(local, [fuzzy, { ...fuzzy, citationCount: 101 }]), null);
-  assert.equal(match.chooseTitleMatch(local, [exact, { ...exact, paperId: "duplicate-exact" }, fuzzy]), null);
-  const longLocal = { title: local.title + " twelve thirteen" };
-  const longExact = candidate({ title: longLocal.title });
-  const fourEdit = candidate({ title: longLocal.title.replace("one two three four", "first second third fourth"), paperId: "four-edits" });
-  const otherFourEdit = candidate({ title: longLocal.title.replace("five six seven eight", "fifth sixth seventh eighth"), paperId: "other-four-edits" });
-  assert.equal(match.chooseTitleMatch(longLocal, [fourEdit, longExact, otherFourEdit]), longExact);
-  assert.equal(match.chooseTitleMatch(longLocal, [fourEdit]), fourEdit);
-  assert.equal(match.chooseTitleMatch(longLocal, [fourEdit, otherFourEdit]), null);
-  assert.equal(match.chooseTitleMatch(longLocal, [fourEdit, { ...fourEdit, citationCount: 101 }]), null);
-  assert.equal(match.chooseTitleMatch(longLocal, [fourEdit, candidate({ title: longLocal.title.replace("thirteen", "last"), paperId: "one-edit" })]), null,
-    "a nearer fuzzy candidate must not silently win over another eligible record");
-});
-
-test("only one identified title match is accepted regardless of other results", () => {
-  const found = candidate();
-  assert.equal(match.chooseTitleMatch(paper, [candidate({ title: "Unrelated", paperId: "other" }), found]), found);
-  assert.equal(match.chooseTitleMatch(paper, [found, { ...found }]), found);
-  assert.equal(match.chooseTitleMatch(paper, [found, candidate({ paperId: "another" })]), null);
-  assert.equal(match.chooseTitleMatch(paper, [found, candidate({ citationCount: 101 })]), null);
-  assert.equal(match.chooseTitleMatch(paper, [candidate({ paperId: "" })]), null);
-  assert.equal(match.chooseTitleMatch(paper, [null]), null);
-  assert.equal(match.chooseTitleMatch(paper, null), null);
-  assert.equal(match.chooseTitleMatch(paper, []), null);
-});
-
-test("zero is a valid match but no count is invented when missing", () => {
-  const zero = candidate({ citationCount: 0 });
-  assert.equal(match.chooseTitleMatch(paper, [zero]).citationCount, 0);
-  const missing = candidate({ citationCount: undefined });
-  assert.equal(match.chooseTitleMatch(paper, [missing]).citationCount, undefined);
+test("exact and fuzzy modes require a matching author and take the highest count with stable ties", () => {
+  const source = { ...paper, title: "one two three four" };
+  const a = work(1, 0, "Ada Smith", "one two three four");
+  const b = work(2, 99, "Ada Smith", "One two three five");
+  const c = work(3, 500, "Other Author", source.title);
+  const d = work(4, 1000, "Ada Smith", "one two six seven");
+  const e = { ...a, id: "https://openalex.org/W5", cited_by_count: 5 };
+  const f = { ...e, id: "https://openalex.org/W6" };
+  assert.equal(match.chooseWork(source, [b, c, d]), null);
+  assert.equal(match.chooseWork(source, [a, b, c, d]), a);
+  assert.equal(match.chooseWork(source, [c, a, f, e]), e);
+  assert.equal(match.chooseWork(source, [e, f]), e);
+  assert.equal(match.chooseWork(source, [b, c, d], true), b);
+  assert.equal(match.chooseWork(source, [b, c, d, e], true), b);
+  assert.equal(match.chooseWork(source, []), null);
+  assert.throws(() => match.chooseWork(source, [{ ...a, cited_by_count: null }]), /invalid citation count/);
 });
 
 for (const { name, run } of tests) {
   try { run(); }
   catch (error) { console.error("FAIL: " + name); throw error; }
 }
-console.log("SS matching tests passed (" + tests.length + " scenarios).");
+console.log("OpenAlex matching tests passed (" + tests.length + " scenarios).");

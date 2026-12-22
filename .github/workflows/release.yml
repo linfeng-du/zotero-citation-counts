@@ -30,6 +30,7 @@ jobs:
         run: |
           test "$TAG" = "v$(node -p 'require("./src/manifest.json").version')"
           node tests/test-matching.cjs
+          node tests/test-openalex.cjs
           node tests/test-main.cjs
           node tests/test-note-store.cjs
       - name: Build XPI and update manifest
@@ -38,5 +39,5 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "$TAG" "dist/semantic-scholar-citations-${TAG#v}.xpi" dist/updates.json \
+          gh release create "$TAG" "dist/zotero-citation-counts-${TAG#v}.xpi" dist/updates.json \
             --verify-tag --notes-from-tag --title "$TAG"

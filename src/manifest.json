@@ -1,13 +1,13 @@
 {
   "manifest_version": 2,
-  "name": "Semantic Scholar Citations",
-  "version": "1.0.5",
-  "description": "Fetch citation counts from Semantic Scholar and display them in the item list.",
+  "name": "Zotero Citation Counts",
+  "version": "2.0.0",
+  "description": "A minimalist Zotero plugin for displaying citation counts.",
   "author": "Local",
   "applications": {
     "zotero": {
       "id": "gs-citation-column@local.codex",
-      "update_url": "https://github.com/linfeng-du/semantic-scholar-citations/releases/latest/download/updates.json",
+      "update_url": "https://github.com/linfeng-du/zotero-citation-counts/releases/latest/download/updates.json",
       "strict_min_version": "10.0",
       "strict_max_version": "10.*"
     }

@@ -1,18 +1,18 @@
 (function (root) {
   "use strict";
 
-  const BASE = "https://api.semanticscholar.org/graph/v1";
-  const BATCH_FIELDS = "title,externalIds,citationCount";
-  const SEARCH_FIELDS = "title,year,authors,citationCount";
-  const API_KEY_PREF = "ssCitationColumn.apiKey";
+  const Client = root.OpenAlexClient || (typeof require === "function" && require("./openalex.js"));
+  const BASE = "https://api.openalex.org";
+  const API_KEY_PREF = "zoteroCitationCounts.openalexApiKey";
+  const NAME = "Zotero Citation Counts";
   const RETRY_BUDGET_MS = 60000;
   const RATE_LIMIT_DELAYS = [4000, 8000, 16000, 24000];
-  const RATE_LIMIT_MESSAGE = "Semantic Scholar's rate limit was reached (429). Please try again later.";
-  const validID = id => typeof id === "string" && /^[a-f0-9]{40}$/i.test(id);
+  const RATE_LIMIT_MESSAGE = "OpenAlex's rate limit was reached (429). Please try again later.";
 
   class SSCitationColumn {
     constructor(deps) {
       Object.assign(this, deps);
+      this.client = new Client(this.match, path => this.request("GET", path));
       this.records = Object.create(null);
       this.pending = new Set();
       this.waiters = new Set();
@@ -89,7 +89,7 @@
         menus: [{
           menuType: "submenu",
           onShowing: (event, context) => {
-            context.menuElem.setAttribute("label", "Semantic Scholar Citations");
+            context.menuElem.setAttribute("label", NAME);
             context.setEnabled(!this.busy && !this.stopped && this.eligible(context.items).length > 0);
           },
           menus: [{
@@ -122,11 +122,11 @@
       if (this.Zotero.Prefs.get(API_KEY_PREF) === undefined) this.Zotero.Prefs.set(API_KEY_PREF, "");
       this.paneID = await this.Zotero.PreferencePanes.register({
         pluginID: this.pluginID, id: "ss-citation-column-preferences",
-        label: "Semantic Scholar", src: "preferences.xhtml"
+        label: NAME, src: "preferences.xhtml"
       });
       this.autoObserverID = this.Zotero.Notifier.registerObserver({
         notify: (event, type, ids, extraData) => this.observeImports(event, type, ids, extraData)
-      }, ["item"], "semantic-scholar-imports");
+      }, ["item"], "zotero-citation-counts-imports");
       if (this.shortcutLabel) {
         for (const win of this.Zotero.getMainWindows()) this.attachWindow(win);
       }
@@ -317,11 +317,19 @@
       const fields = {};
       for (const name of ["DOI", "url", "archiveLocation", "archiveID"]) fields[name] = this.field(item, name);
       const primary = this.Zotero.CreatorTypes?.getPrimaryIDForType(item.itemTypeID) || 1;
+      const creator = item.getCreators().find(c => c.creatorTypeID === primary || c.creatorTypeID === 1);
       return {
         title: this.match.plainTitle(this.field(item, "title")),
         year: (this.field(item, "date").match(/\b[12]\d{3}\b/) || [])[0] || null,
-        authors: item.getCreators().filter(creator => creator.creatorTypeID === primary || creator.creatorTypeID === 1)
-          .map(creator => creator.lastName).filter(Boolean),
+        firstAuthor: creator && {
+          firstName: creator.firstName || "", lastName: creator.lastName || "",
+          name: creator.name || (creator.fieldMode === 1 ? creator.lastName : "") || ""
+        },
+        itemType: item.itemType || this.Zotero.ItemTypes?.getName?.(item.itemTypeID),
+        publicationTitle: this.field(item, "publicationTitle"),
+        proceedingsTitle: this.field(item, "proceedingsTitle"),
+        conferenceName: this.field(item, "conferenceName"),
+        url: fields.url,
         identifiers: this.match.identifiers(fields)
       };
     }
@@ -333,7 +341,7 @@
     key(item) { return item.libraryID + ":" + item.key; }
 
     signature(paper) {
-      return JSON.stringify([this.match.normalizeTitle(paper.title), paper.identifiers]);
+      return JSON.stringify(paper);
     }
 
     cached(item, paper = this.paper(item)) {
@@ -378,7 +386,7 @@
       try { await this.activeTask; }
       catch (error) {
         this.Zotero.logError(error);
-        if (!this.stopped) this.Zotero.alert(this.Zotero.getMainWindow(), "Semantic Scholar", error.message);
+        if (!this.stopped) this.Zotero.alert(this.Zotero.getMainWindow(), NAME, error.message);
       }
       finally {
         this.pending.clear();
@@ -391,10 +399,9 @@
 
     recordID(value) {
       const text = String(value || "").trim();
-      if (validID(text)) return text.toLowerCase();
-      // Only extract an ID; never request a URL supplied through the dialog.
-      const link = text.match(/^https?:\/\/(?:www\.)?semanticscholar\.org\/paper\/(?:[^\s/?#]+\/)?([a-f0-9]{40})\/?(?:[?#][^\s]*)?$/i);
-      return link ? link[1].toLowerCase() : null;
+      // Extract a Work ID only. A pasted URL is never itself requested.
+      const found = /^(?:https?:\/\/(?:(?:www\.)?openalex\.org\/(?:works\/)?|api\.openalex\.org\/works\/))?(W\d+)\/?(?:[?#]\S*)?$/i.exec(text);
+      return found ? found[1].toUpperCase() : null;
     }
 
     async linkItems(items) {
@@ -409,7 +416,7 @@
       try { await this.activeTask; }
       catch (error) {
         this.Zotero.logError(error);
-        if (!this.stopped) this.Zotero.alert(this.Zotero.getMainWindow(), "Semantic Scholar Citations", error.message);
+        if (!this.stopped) this.Zotero.alert(this.Zotero.getMainWindow(), NAME, error.message);
       }
       finally {
         this.pending.clear();
@@ -422,7 +429,7 @@
 
     async linkSelected(item) {
       this.checkRunning();
-      if (this.storageError) throw new Error("Could not read the Semantic Scholar citation data note.\n"
+      if (this.storageError) throw new Error("Could not read the OpenAlex Citation Data note.\n"
         + this.storageError.message);
       const job = { item, paper: this.paper(item), key: this.key(item), done: false };
       const checkItem = () => {
@@ -434,47 +441,30 @@
       };
       const window = this.Zotero.getMainWindow();
       const input = { value: "" };
-      if (!this.promptService.prompt(window, "Semantic Scholar Citations",
-        "Paste a Semantic Scholar paper link or paper ID.", input, null, { value: false })) return;
+      if (!this.promptService.prompt(window, NAME,
+        "Paste an OpenAlex work link or Work ID.", input, null, { value: false })) return;
       checkItem();
       const id = this.recordID(input.value);
-      if (!id) throw new Error("Enter a Semantic Scholar paper link or a 40-character paper ID.");
+      if (!id) throw new Error("Enter an OpenAlex work link or Work ID (W followed by digits).");
       this.pending.add(job.key);
       this.refresh();
-      const result = await this.request("GET", "/paper/" + id + "?fields=" + SEARCH_FIELDS);
+      const result = await this.client.single(id);
       checkItem();
-      if (result === null) throw new Error("No Semantic Scholar record was found for this paper ID.");
-      if (!this.validResult(result) || !this.match.normalizeTitle(result.title) || !this.identifies(id, result)) {
-        throw new Error("Semantic Scholar returned an invalid record or citation count.");
-      }
-      const authors = (Array.isArray(result.authors) ? result.authors : [])
-        .map(author => typeof author?.name === "string" ? author.name : "").filter(Boolean).join(", ");
-      const year = Number.isInteger(result.year) ? String(result.year) : "Not available";
-      const message = "Use this Semantic Scholar record's citation count for this update?\n"
+      const authors = (Array.isArray(result.authorships) ? result.authorships : [])
+        .map(a => a?.raw_author_name || a?.author?.display_name).filter(Boolean).join(", ");
+      const year = Number.isInteger(result.publication_year) ? String(result.publication_year) : "Not available";
+      const message = "Use this OpenAlex record's citation count for this update?\n"
         + "Future updates will search again using the Zotero item's identifiers and title.\n\n"
         + "Zotero item:\n" + job.paper.title + "\n\n"
-        + "Semantic Scholar record:\n" + this.match.plainTitle(result.title) + "\n\n"
+        + "OpenAlex record:\n" + this.match.plainTitle(result.title) + "\n\n"
         + "Authors: " + (authors || "Not available") + "\nYear: " + year
-        + "\nCited By: " + result.citationCount;
-      if (!this.promptService.confirm(window, "Semantic Scholar Citations", message)) return;
+        + "\nCited By: " + result.cited_by_count;
+      if (!this.promptService.confirm(window, NAME, message)) return;
       checkItem();
       // The explicit choice applies to this lookup only. Do not retain the
-      // Semantic Scholar ID or pin subsequent updates to this record.
+      // OpenAlex ID or pin subsequent updates to this record.
       const saved = await this.commit([{ job, result }]);
       if (!saved.length) throw new Error("The item changed during the lookup. Please try again.");
-    }
-
-    validResult(result) {
-      return result && validID(result.paperId) && typeof result.title === "string"
-        && Number.isSafeInteger(result.citationCount) && result.citationCount >= 0;
-    }
-
-    identifies(id, result) {
-      if (!result || !validID(result.paperId)) return false;
-      if (validID(id)) return id.toLowerCase() === result.paperId.toLowerCase();
-      const external = result.externalIds || {};
-      const ids = this.match.identifiers({ DOI: external.DOI, archiveID: external.ArXiv });
-      return ids.some(other => other.toLowerCase() === id.toLowerCase());
     }
 
     importJobActive(job) {
@@ -483,14 +473,14 @@
 
     async commit(matches) {
       this.checkRunning();
-      const accepted = matches.filter(({ job }) => this.importJobActive(job)
+      const accepted = matches.filter(({ job }) => !job.item.deleted && this.key(job.item) === job.key && this.importJobActive(job)
         && this.signature(this.paper(job.item)) === this.signature(job.paper));
       if (!accepted.length) return [];
       const updated = {};
       for (const { job, result } of accepted) {
         updated[job.key] = {
           title: this.match.normalizeTitle(job.paper.title), identifiers: job.paper.identifiers,
-          count: result.citationCount, updatedAt: new Date(this.now()).toISOString()
+          count: result.cited_by_count, updatedAt: new Date(this.now()).toISOString()
         };
       }
       await this.writeRecords(updated);
@@ -504,7 +494,8 @@
 
     async commitNoMatch(job) {
       this.checkRunning();
-      if (!this.importJobActive(job) || this.signature(this.paper(job.item)) !== this.signature(job.paper)) return false;
+      if (job.item.deleted || this.key(job.item) !== job.key || !this.importJobActive(job)
+          || this.signature(this.paper(job.item)) !== this.signature(job.paper)) return false;
       // Keep any previous count, but distinguish a
       // confirmed missing title match from an unqueried item or request error.
       const previous = this.cached(job.item, job.paper);
@@ -525,166 +516,54 @@
       this.records = await this.saveTask;
     }
 
-    async searchTitleCandidates(query) {
-      const readCandidates = (response, allowMissing, limit = Infinity) => {
-        if (response === null && allowMissing) return [];
-        // Relevance search omits data entirely for some successful zero-hit
-        // responses. Accept an explicit zero total, not an arbitrary empty body.
-        if (response?.total === 0 && response.data === undefined) return [];
-        if (!response || !Array.isArray(response.data) || response.data.length > limit) {
-          throw new Error("Semantic Scholar returned an invalid title search response.");
-        }
-        return response.data;
-      };
-      const primary = readCandidates(await this.request("GET",
-        "/paper/search/match?query=" + encodeURIComponent(query) + "&fields=" + SEARCH_FIELDS), true);
-      if (primary.length) return primary;
-      // The closest-title endpoint can return no result even when relevance
-      // search finds the paper. Check the first 100 relevance-ranked candidates
-      // using the same title rules, without persisting or guessing a paper ID.
-      // The relevance endpoint does not handle hyphenated query terms reliably.
-      const fallbackQuery = query.replace(/[-\u2010-\u2015\u2212]/g, " ").replace(/\s+/g, " ").trim();
-      const queries = [fallbackQuery];
-      const colon = fallbackQuery.search(/[:\uff1a]/);
-      const subtitle = colon >= 0 ? fallbackQuery.slice(colon + 1).trim() : "";
-      // A renamed or joined method name can prevent retrieval. Only after an
-      // empty full-title search, try its subtitle; verify against the original
-      // complete title in updateSelected, never against this shortened query.
-      if (subtitle && subtitle !== fallbackQuery) queries.push(subtitle);
-      for (const searchQuery of queries) {
-        const candidates = readCandidates(await this.request("GET", "/paper/search?query="
-          + encodeURIComponent(searchQuery) + "&limit=100&fields=" + SEARCH_FIELDS), false, 100);
-        if (candidates.length) return candidates;
-      }
-      return [];
-    }
-
     async updateSelected(items, automatic = false) {
-      if (this.storageError) throw new Error("Could not read the Semantic Scholar citation data note.\n"
+      if (this.storageError) throw new Error("Could not read the OpenAlex Citation Data note.\n"
         + this.storageError.message);
-      const jobs = items.map(item => {
-        const paper = this.paper(item);
-        return { item, paper, key: this.key(item), ids: [...new Set(paper.identifiers)], done: false,
-          autoEntry: automatic ? this.autoImports.get(item.id) : null };
-      });
+      const jobs = items.map(item => ({
+        item, paper: this.paper(item), key: this.key(item), done: false,
+        autoEntry: automatic ? this.autoImports.get(item.id) : null
+      }));
       for (const job of jobs) this.pending.add(job.key);
       this.refresh();
       const failures = [];
+      let updated = 0;
+      const active = job => {
+        this.checkRunning();
+        return this.importJobActive(job);
+      };
+      const fail = async (job, message, noMatch = false) => {
+        if (active(job)) {
+          if (noMatch && !await this.commitNoMatch(job)) {
+            message = "The item changed during the lookup. Please try again.";
+          }
+          failures.push(job.paper.title + ":\n" + message);
+        }
+        job.done = true;
+        this.pending.delete(job.key);
+        this.refresh();
+      };
+      const commit = async matches => {
+        const saved = await this.commit(matches);
+        updated += saved.length;
+        for (const { job } of matches) {
+          if (!job.done) await fail(job, "The item changed during the lookup. Please try again.");
+        }
+      };
       try {
-        // Resolve the item's current DOI/arXiv identifiers afresh on every
-        // update. Never reuse a previous automatic match's Semantic Scholar ID.
-        // Null results fall through to the
-        // next identifier, then to title search, without discarding old values.
-        while (jobs.some(job => !job.done && this.importJobActive(job) && job.ids.length)) {
-          this.checkRunning();
-          const groups = new Map();
-          for (const job of jobs.filter(job => !job.done && this.importJobActive(job) && job.ids.length)) {
-            const id = job.ids.shift();
-            if (!groups.has(id)) groups.set(id, []);
-            groups.get(id).push(job);
-          }
-          const entries = [...groups];
-          for (let offset = 0; offset < entries.length; offset += 500) {
-            const chunk = entries.slice(offset, offset + 500);
-            const response = await this.request("POST", "/paper/batch?fields=" + BATCH_FIELDS, { ids: chunk.map(([id]) => id) });
-            if (!Array.isArray(response) || response.length !== chunk.length) {
-              throw new Error("Semantic Scholar returned an incomplete batch response.");
-            }
-            const matches = [];
-            for (let i = 0; i < chunk.length; i++) {
-              const [id, group] = chunk[i];
-              const result = response[i];
-              // Verify identifiers as well as position so a shifted response
-              // cannot silently attach another paper's count to this item.
-              if (!this.validResult(result) || !this.identifies(id, result)) continue;
-              for (const job of group) matches.push({ job, result });
-            }
-            if (matches.length) await this.commit(matches);
-          }
-        }
-
-        const searches = new Map();
-        for (const job of jobs.filter(job => !job.done)) {
-          this.checkRunning();
-          if (!this.importJobActive(job)) {
-            this.pending.delete(job.key);
-            continue;
-          }
-          if (this.signature(this.paper(job.item)) !== this.signature(job.paper)) {
-            failures.push({ title: job.paper.title, message: "The title or identifiers changed during the lookup. Please try again." });
-          }
-          else {
-            const query = this.match.plainTitle(job.paper.title);
-            if (!searches.has(query)) {
-              try {
-                searches.set(query, await this.searchTitleCandidates(query));
-              }
-              catch (error) {
-                if (error.name !== "PaperQueryError") throw error;
-                if (this.importJobActive(job)) failures.push({ title: job.paper.title, message: error.message });
-                this.pending.delete(job.key);
-                this.refresh();
-                continue;
-              }
-            }
-            if (!this.importJobActive(job)) {
-              this.pending.delete(job.key);
-              continue;
-            }
-            const candidates = searches.get(query);
-            const result = this.match.chooseTitleMatch(job.paper, candidates);
-            if (this.validResult(result)) {
-              const saved = await this.commit([{ job, result }]);
-              if (!saved.length) failures.push({ title: job.paper.title, message: "The item changed during the lookup. Please try again." });
-            }
-            else {
-              const validCandidates = candidates.every(candidate => candidate && validID(candidate.paperId)
-                && typeof candidate.title === "string" && this.match.normalizeTitle(candidate.title));
-              const matchingTitle = candidates.some(candidate => candidate
-                && this.match.matchesTitle(job.paper, candidate));
-              let message;
-              if (!validCandidates) {
-                message = "Semantic Scholar returned invalid paper data.";
-              }
-              else if (!matchingTitle) {
-                const saved = await this.commitNoMatch(job);
-                if (!saved) message = "The item changed during the lookup. Please try again.";
-                else if (!candidates.length) {
-                  message = "Semantic Scholar returned no matching paper for this title.";
-                }
-                else {
-                  const titles = [...new Set(candidates.map(candidate => this.match.plainTitle(candidate.title)))];
-                  message = "No title match was found on Semantic Scholar. Returned "
-                    + (titles.length === 1 ? "title: " : "titles: ")
-                    + titles.slice(0, 3).map(title => '"' + title + '"').join("; ")
-                    + (titles.length > 3 ? "; ... (" + (titles.length - 3) + " more titles)." : ".");
-                }
-              }
-              else if (result) {
-                message = "The matching paper has no valid citation count.";
-              }
-              else {
-                message = "Could not uniquely verify the matching Semantic Scholar record.";
-              }
-              if (message) failures.push({ title: job.paper.title, message });
-            }
-          }
-          this.pending.delete(job.key);
-          this.refresh();
-        }
+        await this.client.lookup(jobs, { active, commit, fail });
       }
       catch (error) {
         if (this.stopped || error.name === "AbortError") throw error;
-        throw new Error(error.message + "\n\nUpdated: " + jobs.filter(job => job.done).length
-          + "." + (failures.length ? "\n\n" + failures.map(f => f.title + ":\n" + f.message).join("\n\n") : ""));
+        throw new Error(error.message + "\n\nUpdated: " + updated + "."
+          + (failures.length ? "\n\n" + failures.join("\n\n") : ""));
       }
       if (failures.length) {
-        throw new Error("Lookup complete. Updated: " + jobs.filter(job => job.done).length + ". Failed: " + failures.length + ".\n\n"
-          + failures.map(f => f.title + ":\n" + f.message).join("\n\n"));
+        throw new Error("Lookup complete. Updated: " + updated + ". Failed: " + failures.length
+          + ".\n\n" + failures.join("\n\n"));
       }
     }
 
-    async request(method, path, body) {
+    async request(method, path) {
       // One retry budget per command, across all chunks and title lookups.
       // Normal first-attempt successes never consume it.
       const start = this.now();
@@ -706,16 +585,15 @@
         const configuredKey = this.Zotero.Prefs.get(API_KEY_PREF);
         const apiKey = typeof configuredKey === "string" ? configuredKey.trim() : "";
         if (/[\r\n]/.test(apiKey)) {
-          throw new Error("Invalid S2 API Key. Please check it in Preferences > Semantic Scholar.");
+          throw new Error("Invalid OpenAlex API Key. Please check it in Preferences > Zotero Citation Counts.");
         }
         let xhr;
         let networkError;
         try {
           xhr = await this.Zotero.HTTP.request(method, BASE + path, {
-            ...(body ? { body: JSON.stringify(body) } : {}),
             headers: {
-              Accept: "application/json", ...(body ? { "Content-Type": "application/json" } : {}),
-              ...(apiKey ? { "x-api-key": apiKey } : {})
+              Accept: "application/json",
+              ...(apiKey ? { Authorization: "Bearer " + apiKey } : {})
             },
             responseType: "json", successCodes: false,
             timeout: failure ? Math.min(30000, deadline - now) : 30000,
@@ -732,26 +610,25 @@
           if (received > deadline && xhr?.status !== 429) throw failure;
         }
         if (xhr?.status === 200) return xhr.response;
-        if (xhr?.status === 404 && method === "GET" && path.split("?")[0] !== "/paper/search") return null;
+        if (xhr?.status === 404 && /^\/works\/W\d+\?/.test(path)) return null;
         const status = xhr?.status || 0;
-        // The batch API can reject an entire set of unrecognized IDs with
-        // this specific 400 instead of returning null entries. Keep each
-        // paper unresolved so it can try another ID, then its exact title.
-        if (status === 400 && method === "POST" && path.split("?")[0] === "/paper/batch"
-            && xhr.response?.error === "No valid paper ids given"
-            && Array.isArray(body?.ids) && body.ids.length > 0 && body.ids.length <= 500) {
-          return body.ids.map(() => null);
-        }
-        if (method === "GET" && ["/paper/search/match", "/paper/search"].includes(path.split("?")[0])
-            && [400, 414, 422].includes(status)) {
-          const error = new Error("Semantic Scholar rejected this title query (" + status + "). The item was skipped. Please check its title.");
+        // Split only item-specific errors. A broken field or endpoint would
+        // otherwise repeat the same failed request for every item.
+        const rejectedValue = status === 400 && /invalid (?:filter value|value|title|query)|query syntax|failed to parse (?:value|query)/i
+          .test([xhr.response?.error, xhr.response?.message].join(" "));
+        if (path.startsWith("/works?") && (rejectedValue || status === 414 || status === 422)) {
+          const error = new Error("OpenAlex rejected this query (" + status + "). Please check the item metadata.");
           error.name = "PaperQueryError";
           throw error;
         }
         if (status === 401 || status === 403) {
-          throw new Error("Semantic Scholar denied access (" + status + "). "
-            + (apiKey ? "Please check your S2 API Key in Preferences > Semantic Scholar."
-              : "Please try again later or enter an S2 API Key in Preferences > Semantic Scholar."));
+          throw new Error("OpenAlex denied access (" + status + "). "
+            + (apiKey ? "Please check your OpenAlex API Key in Preferences > Zotero Citation Counts."
+              : "Please try again later or enter an OpenAlex API key in Preferences > Zotero Citation Counts."));
+        }
+        if (status === 429 && xhr.response?.reason === "daily_budget") {
+          throw new Error("OpenAlex's daily budget has been reached. Please try again after it resets."
+            + (apiKey ? "" : " You can also enter an OpenAlex API key in Preferences > Zotero Citation Counts."));
         }
         let retryAfter = 0;
         const header = xhr?.getResponseHeader?.("Retry-After");
@@ -770,7 +647,7 @@
         }
         else {
           const retryable = !!networkError || status === 0 || status >= 500;
-          failure = new Error("The Semantic Scholar request failed"
+          failure = new Error("The OpenAlex request failed"
             + (status ? " (" + status + ")" : " (network unavailable or request timed out)") + ".");
           if (!retryable || attempt >= 2) throw failure;
           retryAt = received + Math.max(5000 * (2 ** attempt), retryAfter);
